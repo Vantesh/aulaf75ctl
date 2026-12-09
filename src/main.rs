@@ -3,8 +3,10 @@ compile_error!("aulaf75ctl currently supports Linux hidraw only");
 
 mod cli;
 mod device;
+mod keymap;
 mod power;
 mod protocol;
+mod rgb_layout;
 mod static_write;
 mod wireless;
 
@@ -35,34 +37,12 @@ struct Report {
     error: Option<Error>,
     #[serde(skip_serializing_if = "Option::is_none")]
     lighting: Option<Lighting>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    static_plan: Option<protocol::LightingPlan>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    static_result: Option<static_write::ApplyResult>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    effect_plan: Option<protocol::LightingPlan>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    effect_result: Option<static_write::ApplyResult>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    brightness_plan: Option<protocol::LightingPlan>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    brightness_result: Option<static_write::ApplyResult>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    speed_plan: Option<protocol::LightingPlan>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    speed_result: Option<static_write::ApplyResult>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    palette_plan: Option<protocol::LightingPlan>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    palette_result: Option<static_write::ApplyResult>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    power_plan: Option<protocol::LightingPlan>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    power_result: Option<static_write::ApplyResult>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    indicator_plan: Option<protocol::LightingPlan>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    indicator_result: Option<static_write::ApplyResult>,
+    #[serde(skip)]
+    layout: Option<rgb_layout::Layout>,
+    #[serde(skip)]
+    plan: Option<protocol::LightingPlan>,
+    #[serde(skip)]
+    apply: Option<(&'static str, static_write::ApplyResult)>,
 }
 
 #[derive(Serialize)]
@@ -84,29 +64,14 @@ struct Lighting {
 }
 
 fn run(options: cli::Options) -> Report {
-    let request = match &options.command {
-        cli::Command::Indicator(mode) => Some(protocol::LightingRequest::Indicator(*mode)),
-        cli::Command::Static(color) => Some(protocol::LightingRequest::Static(*color)),
-        cli::Command::Effect(effect) => Some(protocol::LightingRequest::Effect(*effect)),
-        cli::Command::Brightness(level) => Some(protocol::LightingRequest::Brightness(*level)),
-        cli::Command::Speed(level) => Some(protocol::LightingRequest::Speed(*level)),
-        cli::Command::Palette(palette) => Some(protocol::LightingRequest::Palette(*palette)),
-        cli::Command::Power(action) => Some(protocol::LightingRequest::Power(*action)),
-        cli::Command::Apply { request, .. } => Some(*request),
-        _ => None,
-    };
-    let name = match options.command {
+    let name = match &options.command {
         cli::Command::Devices => "devices",
+        cli::Command::Battery => "battery",
         cli::Command::IndicatorStatus => "indicator_status",
+        cli::Command::ExportRgb => "lighting_export",
+        cli::Command::Keymap => "keymap",
         cli::Command::Color(_) => "lighting_color",
-        cli::Command::Static(_)
-        | cli::Command::Indicator(_)
-        | cli::Command::Effect(_)
-        | cli::Command::Brightness(_)
-        | cli::Command::Speed(_)
-        | cli::Command::Palette(_)
-        | cli::Command::Power(_)
-        | cli::Command::Apply { .. } => request.unwrap().command(),
+        cli::Command::Plan(request) | cli::Command::Apply { request, .. } => request.command(),
         _ => "status",
     };
     let color = match options.command {
@@ -119,20 +84,9 @@ fn run(options: cli::Options) -> Report {
         ok: false,
         devices: Vec::new(),
         error: None,
-        static_plan: None,
-        static_result: None,
-        effect_plan: None,
-        effect_result: None,
-        brightness_plan: None,
-        brightness_result: None,
-        speed_plan: None,
-        speed_result: None,
-        palette_plan: None,
-        palette_result: None,
-        power_plan: None,
-        power_result: None,
-        indicator_plan: None,
-        indicator_result: None,
+        plan: None,
+        apply: None,
+        layout: None,
         lighting: color.map(|color| Lighting {
             rgb: color.0,
             command: if options.transport == Some(device::Transport::Wireless) {
@@ -155,10 +109,12 @@ fn run(options: cli::Options) -> Report {
             packets_hex: (options.dry_run
                 && options.transport == Some(device::Transport::Wireless))
             .then(|| {
-                wireless::preview_packets(color)
-                    .iter()
-                    .map(|p| p.iter().map(|b| format!("{b:02x}")).collect())
-                    .collect()
+                vec![
+                    wireless::preview_packet(color)
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect(),
+                ]
             }),
             packet_hex: (options.dry_run && options.transport != Some(device::Transport::Wireless))
                 .then(|| {
@@ -185,7 +141,11 @@ fn run(options: cli::Options) -> Report {
         ));
         return report;
     }
-    let review = if let cli::Command::Apply { review, .. } = &options.command {
+    let review = if let cli::Command::Apply {
+        review: Some(review),
+        ..
+    } = &options.command
+    {
         match static_write::load_review(review) {
             Ok(value) => Some(value),
             Err(error) => {
@@ -208,64 +168,39 @@ fn run(options: cli::Options) -> Report {
             return report;
         }
     }
-    if let Some(request) = request {
-        let indicator = request.indicator().is_some();
-        let effect = request.effect().is_some();
-        let brightness = request.brightness().is_some();
-        let speed = request.speed().is_some();
-        let palette = request.palette().is_some();
-        let power = request.power().is_some();
-        if matches!(options.command, cli::Command::Apply { .. }) {
-            let result =
-                device::apply_lighting(&mut report.devices, request, review.as_ref().unwrap());
+    match options.command {
+        cli::Command::ExportRgb => match device::export_rgb(&report.devices) {
+            Ok(layout) => {
+                report.ok = true;
+                report.layout = Some(layout);
+            }
+            Err(error) => report.error = Some(error),
+        },
+        cli::Command::Keymap => match device::read_keymap(&mut report.devices) {
+            Ok(()) => report.ok = true,
+            Err(error) => report.error = Some(error),
+        },
+        cli::Command::Battery => match device::read_battery(&mut report.devices) {
+            Ok(()) => report.ok = true,
+            Err(error) => report.error = Some(error),
+        },
+        cli::Command::Apply { request, .. } => {
+            let result = device::apply_lighting(&mut report.devices, &request, review.as_ref());
             report.ok = result.error.is_none();
             report.error = result.error.clone();
-            if indicator {
-                report.indicator_result = Some(result);
-            } else if power {
-                report.power_result = Some(result);
-            } else if palette {
-                report.palette_result = Some(result);
-            } else if speed {
-                report.speed_result = Some(result);
-            } else if brightness {
-                report.brightness_result = Some(result);
-            } else if effect {
-                report.effect_result = Some(result);
-            } else {
-                report.static_result = Some(result);
-            }
-        } else {
-            match device::prepare_lighting(&mut report.devices, request) {
+            report.apply = Some((request.result_key(), result));
+        }
+        cli::Command::Plan(request) => {
+            match device::prepare_lighting(&mut report.devices, &request) {
                 Ok(plan) => {
                     report.ok = true;
-                    if indicator {
-                        report.indicator_plan = Some(plan);
-                    } else if power {
-                        report.power_plan = Some(plan);
-                    } else if palette {
-                        report.palette_plan = Some(plan);
-                    } else if speed {
-                        report.speed_plan = Some(plan);
-                    } else if brightness {
-                        report.brightness_plan = Some(plan);
-                    } else if effect {
-                        report.effect_plan = Some(plan);
-                    } else {
-                        report.static_plan = Some(plan);
-                    }
+                    report.plan = Some(plan);
                 }
                 Err(error) => report.error = Some(error),
             }
         }
-        return report;
+        command => operate(&mut report, command, device::inspect, device::preview_color),
     }
-    operate(
-        &mut report,
-        options.command,
-        device::inspect,
-        device::preview_color,
-    );
     report
 }
 
@@ -355,20 +290,9 @@ fn main() -> ExitCode {
                 devices: Vec::new(),
                 error: Some(error),
                 lighting: None,
-                static_plan: None,
-                static_result: None,
-                effect_plan: None,
-                effect_result: None,
-                brightness_plan: None,
-                brightness_result: None,
-                speed_plan: None,
-                speed_result: None,
-                palette_plan: None,
-                palette_result: None,
-                power_plan: None,
-                power_result: None,
-                indicator_plan: None,
-                indicator_result: None,
+                layout: None,
+                plan: None,
+                apply: None,
             },
             true,
         ),
@@ -383,7 +307,11 @@ fn main() -> ExitCode {
     }
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    let result = if json {
+    let result = if let Some(layout) = &report.layout {
+        serde_json::to_writer(&mut out, layout)
+            .map_err(io::Error::other)
+            .and_then(|()| writeln!(out))
+    } else if json {
         json_report(&report, details)
             .and_then(|value| serde_json::to_writer(&mut out, &value))
             .map_err(io::Error::other)
@@ -407,6 +335,16 @@ fn main() -> ExitCode {
                 if let Some(config) = &device.configuration {
                     writeln!(
                         out,
+                        "  Win lock: {}; knob mode: {}",
+                        match config.win_lock {
+                            Some(true) => "on",
+                            Some(false) => "off",
+                            None => "unknown",
+                        },
+                        config.knob_mode.unwrap_or("unknown")
+                    )?;
+                    writeln!(
+                        out,
                         "  Config: {} bytes, valid signature; lighting {} (raw mode {:02x?})",
                         config.length, config.lighting_mode, config.mode_bytes
                     )?;
@@ -428,6 +366,18 @@ fn main() -> ExitCode {
                             .map_or_else(|| "unknown".into(), |c| c.to_string())
                     )?;
                 }
+                if let Some(keymap) = &device.keymap {
+                    for (name, entries) in [("Base", &keymap.base), ("Fn", &keymap.function)] {
+                        writeln!(out, "  {name} layer:")?;
+                        for entry in entries.iter().filter(|entry| entry.kind != "empty") {
+                            writeln!(
+                                out,
+                                "    {:3}  {:02x?}  {}",
+                                entry.slot, entry.raw, entry.kind
+                            )?;
+                        }
+                    }
+                }
                 if let Some(config) = &device.configuration {
                     writeln!(
                         out,
@@ -438,6 +388,13 @@ fn main() -> ExitCode {
                             .map_or_else(|| "unknown".into(), |mode| mode.to_string()),
                         config.charging_indicator.value
                     )?;
+                    if device.transport == device::Transport::Wireless {
+                        writeln!(
+                            out,
+                            "  Sleep timeout: {}",
+                            sleep_timeout_label(config.sleep_timeout_seconds)
+                        )?;
+                    }
                 }
                 if let Some(model) = &device.model {
                     writeln!(
@@ -445,6 +402,9 @@ fn main() -> ExitCode {
                         "  Model: {} ({:02x?}), expected F75 identity matched: {}",
                         model.identity, model.payload, model.matches_expected
                     )?;
+                }
+                if let Some(battery) = &device.battery {
+                    writeln!(out, "  Battery: {}% (estimated)", battery.estimated_percent)?;
                 }
             }
             if let Some(lighting) = &report.lighting {
@@ -469,28 +429,10 @@ fn main() -> ExitCode {
                     )?;
                 }
             }
-            if let Some(plan) = report
-                .static_plan
-                .as_ref()
-                .or(report.effect_plan.as_ref())
-                .or(report.brightness_plan.as_ref())
-                .or(report.speed_plan.as_ref())
-                .or(report.palette_plan.as_ref())
-                .or(report.power_plan.as_ref())
-                .or(report.indicator_plan.as_ref())
-            {
+            if let Some(plan) = &report.plan {
                 print_lighting_plan(&mut out, plan)?;
             }
-            if let Some(result) = report
-                .static_result
-                .as_ref()
-                .or(report.effect_result.as_ref())
-                .or(report.brightness_result.as_ref())
-                .or(report.speed_result.as_ref())
-                .or(report.palette_result.as_ref())
-                .or(report.power_result.as_ref())
-                .or(report.indicator_result.as_ref())
-            {
+            if let Some((_, result)) = &report.apply {
                 if let Some(power) = &result.power {
                     writeln!(
                         out,
@@ -503,6 +445,14 @@ fn main() -> ExitCode {
                     if let Some(target) = power.restoration_target {
                         writeln!(out, "  Restoration target: {} ({})", target.name, target.id)?;
                     }
+                } else if result.requested_sleep_timeout_seconds.is_some() {
+                    writeln!(
+                        out,
+                        "Sleep timeout apply: {}; configuration {}, matrix {}",
+                        sleep_timeout_label(result.requested_sleep_timeout_seconds),
+                        result.configuration_write,
+                        result.matrix_write
+                    )?;
                 } else if let Some(mode) = result.requested_indicator {
                     writeln!(
                         out,
@@ -584,8 +534,27 @@ fn main() -> ExitCode {
                 } else if let Some(rgb) = result.requested_rgb {
                     writeln!(
                         out,
-                        "Static apply #{:02x}{:02x}{:02x}: matrix write {}, configuration write {}",
-                        rgb[0], rgb[1], rgb[2], result.matrix_write, result.configuration_write
+                        "Static apply #{:02x}{:02x}{:02x}{}: matrix write {}, configuration write {}",
+                        rgb[0],
+                        rgb[1],
+                        rgb[2],
+                        result
+                            .key
+                            .map_or_else(String::new, |k| format!(" at LED slot {k}")),
+                        result.matrix_write,
+                        result.configuration_write
+                    )?;
+                } else if report.command == "lighting_keys" {
+                    writeln!(
+                        out,
+                        "RGB batch apply: matrix write {}, configuration write {}",
+                        result.matrix_write, result.configuration_write
+                    )?;
+                } else if report.command == "lighting_restore" {
+                    writeln!(
+                        out,
+                        "RGB restore: matrix write {}; active effect and configuration unchanged",
+                        result.matrix_write
                     )?;
                 }
                 writeln!(
@@ -628,6 +597,14 @@ fn main() -> ExitCode {
     }
 }
 
+fn sleep_timeout_label(seconds: Option<u16>) -> String {
+    match seconds {
+        Some(0) => "never".into(),
+        Some(seconds) => format!("{seconds} seconds"),
+        None => "unknown".into(),
+    }
+}
+
 fn print_lighting_plan(out: &mut impl Write, plan: &protocol::LightingPlan) -> io::Result<()> {
     if let Some(power) = &plan.power {
         writeln!(
@@ -646,6 +623,14 @@ fn print_lighting_plan(out: &mut impl Write, plan: &protocol::LightingPlan) -> i
                 target.name, target.id
             )?;
         }
+    } else if plan.requested_sleep_timeout_seconds.is_some() {
+        writeln!(
+            out,
+            "Sleep timeout plan: {} -> {}; no-op {}",
+            sleep_timeout_label(plan.previous_sleep_timeout_seconds),
+            sleep_timeout_label(plan.requested_sleep_timeout_seconds),
+            plan.no_op
+        )?;
     } else if let Some(mode) = plan.requested_indicator {
         writeln!(
             out,
@@ -709,20 +694,42 @@ fn print_lighting_plan(out: &mut impl Write, plan: &protocol::LightingPlan) -> i
             plan.brightness
                 .map_or_else(|| "inapplicable".into(), |b| format!("{b}/9"))
         )?;
+    } else if plan.command() == "lighting_restore" {
+        writeln!(
+            out,
+            "RGB restore plan: active effect and configuration unchanged; no-op {}",
+            plan.no_op
+        )?;
+    } else if let Some(edits) = &plan.edits {
+        writeln!(
+            out,
+            "RGB batch plan: {} LED slots; no-op {}",
+            edits.len(),
+            plan.no_op
+        )?;
+        for edit in edits {
+            let [r, g, b] = edit.rgb;
+            writeln!(out, "  slot {}: #{r:02x}{g:02x}{b:02x}", edit.slot)?;
+        }
     } else if let Some(rgb) = plan.rgb {
         writeln!(
             out,
-            "Static plan #{:02x}{:02x}{:02x}: brightness {}/9; no-op {}",
+            "Static plan #{:02x}{:02x}{:02x}{}: {}; no-op {}",
             rgb[0],
             rgb[1],
             rgb[2],
-            plan.brightness.unwrap(),
+            plan.key
+                .map_or_else(String::new, |k| format!(" at LED slot {k}")),
+            plan.brightness.map_or_else(
+                || "active effect unchanged".into(),
+                |b| format!("brightness {b}/9")
+            ),
             plan.no_op
         )?;
     }
     writeln!(
         out,
-        "  Matrix: {} changed bytes; padding preserved; configuration: {} changed bytes{}",
+        "  Matrix: {} changed bytes; configuration: {} changed bytes{}",
         plan.matrix_diff.len(),
         plan.configuration_diff.len(),
         if plan.configuration_refresh {
@@ -753,16 +760,11 @@ fn json_report(report: &Report, details: bool) -> Result<serde_json::Value, serd
     value["observed_native_effects"] = serde_json::to_value(
         protocol::OBSERVED_NATIVE_EFFECT_IDS.map(|id| protocol::Effect::from_id(id).unwrap()),
     )?;
-    if let Some(plan) = report
-        .static_plan
-        .as_ref()
-        .or(report.effect_plan.as_ref())
-        .or(report.brightness_plan.as_ref())
-        .or(report.speed_plan.as_ref())
-        .or(report.palette_plan.as_ref())
-        .or(report.power_plan.as_ref())
-        .or(report.indicator_plan.as_ref())
-    {
+    if let Some((key, result)) = &report.apply {
+        value[*key] = serde_json::to_value(result)?;
+    }
+    if let Some(plan) = &report.plan {
+        value[plan.plan_key()] = serde_json::to_value(plan)?;
         value["review_ready"] = details.into();
         if !details {
             let object = value[plan.plan_key()].as_object_mut().unwrap();
@@ -832,20 +834,9 @@ mod tests {
             devices: Vec::new(),
             error: None,
             lighting: None,
-            static_plan: Some(plan),
-            static_result: None,
-            effect_plan: None,
-            effect_result: None,
-            brightness_plan: None,
-            brightness_result: None,
-            speed_plan: None,
-            speed_result: None,
-            palette_plan: None,
-            palette_result: None,
-            power_plan: None,
-            power_result: None,
-            indicator_plan: None,
-            indicator_result: None,
+            plan: Some(plan),
+            apply: None,
+            layout: None,
         };
         let summary = json_report(&report, false).unwrap();
         assert_eq!(summary["review_ready"], false);
@@ -868,8 +859,7 @@ mod tests {
         .unwrap();
         let report = Report {
             command: "lighting_effect",
-            static_plan: None,
-            effect_plan: Some(effect_plan),
+            plan: Some(effect_plan),
             ..report
         };
         let summary = json_report(&report, false).unwrap();
@@ -901,8 +891,7 @@ mod tests {
         assert!(text.contains("configuration[94]: 9 -> 5"));
         let report = Report {
             command: "lighting_brightness",
-            effect_plan: None,
-            brightness_plan: Some(plan),
+            plan: Some(plan),
             ..report
         };
         let summary = json_report(&report, false).unwrap();
@@ -944,8 +933,7 @@ mod tests {
         assert!(text.contains("palette preserved"));
         let report = Report {
             command: "lighting_speed",
-            brightness_plan: None,
-            speed_plan: Some(plan),
+            plan: Some(plan),
             ..report
         };
         let summary = json_report(&report, false).unwrap();
@@ -993,8 +981,7 @@ mod tests {
         assert!(text.contains("speed preserved"));
         let report = Report {
             command: "lighting_palette",
-            speed_plan: None,
-            palette_plan: Some(plan),
+            plan: Some(plan),
             ..report
         };
         let summary = json_report(&report, false).unwrap();
@@ -1040,8 +1027,7 @@ mod tests {
         );
         let report = Report {
             command: "indicator_mode",
-            palette_plan: None,
-            indicator_plan: Some(indicator_plan),
+            plan: Some(indicator_plan),
             ..report
         };
         let summary = json_report(&report, false).unwrap();
@@ -1101,20 +1087,9 @@ mod tests {
             devices: Vec::new(),
             error: Some(Error::new("device_not_found", "No supported candidate")),
             lighting: None,
-            static_plan: None,
-            static_result: None,
-            effect_plan: None,
-            effect_result: None,
-            brightness_plan: None,
-            brightness_result: None,
-            speed_plan: None,
-            speed_result: None,
-            palette_plan: None,
-            palette_result: None,
-            power_plan: None,
-            power_result: None,
-            indicator_plan: None,
-            indicator_result: None,
+            plan: None,
+            apply: None,
+            layout: None,
         };
         let output = json_report(&report, false).unwrap();
         assert_eq!(output["schema_version"], 1);

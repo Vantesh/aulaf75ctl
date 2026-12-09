@@ -6,7 +6,6 @@ use std::process::Command;
 fn json_stdout_and_exit_status_are_a_client_contract() {
     for (args, code) in [
         (vec!["devices", "--unknown", "--json"], 2),
-        (vec!["indicator", "mode", "off", "--apply", "--json"], 2),
         (vec!["indicator", "mode", "blink", "--dry-run", "--json"], 2),
         (
             vec!["indicator", "status", "--transport", "wireless", "--json"],
@@ -29,8 +28,6 @@ fn json_stdout_and_exit_status_are_a_client_contract() {
             2,
         ),
         (vec!["lighting", "brightness", "70", "--json"], 2),
-        (vec!["lighting", "off", "--apply", "--json"], 2),
-        (vec!["lighting", "on", "--apply", "--json"], 2),
         (
             vec![
                 "lighting",
@@ -54,18 +51,15 @@ fn json_stdout_and_exit_status_are_a_client_contract() {
             2,
         ),
         (vec!["lighting", "palette", "green", "--json"], 2),
-        (vec!["lighting", "palette", "green", "--apply", "--json"], 2),
         (vec!["lighting", "palette", "8", "--dry-run", "--json"], 2),
         (
             vec!["lighting", "palette", "#ff0000", "--dry-run", "--json"],
             2,
         ),
         (vec!["lighting", "speed", "2", "--json"], 2),
-        (vec!["lighting", "speed", "2", "--apply", "--json"], 2),
         (vec!["lighting", "speed", "-1", "--dry-run", "--json"], 2),
         (vec!["lighting", "speed", "5", "--dry-run", "--json"], 2),
         (vec!["lighting", "brightness", "5", "--json"], 2),
-        (vec!["lighting", "brightness", "5", "--apply", "--json"], 2),
         (
             vec!["lighting", "brightness", "-1", "--dry-run", "--json"],
             2,
@@ -76,23 +70,7 @@ fn json_stdout_and_exit_status_are_a_client_contract() {
         ),
         (vec!["lighting", "off", "--json"], 2),
         (vec!["lighting", "effect", "rainbow", "--json"], 2),
-        (
-            vec!["lighting", "effect", "rainbow", "--apply", "--json"],
-            2,
-        ),
         (vec!["lighting", "effect", "rain", "--dry-run", "--json"], 2),
-        (
-            vec![
-                "lighting",
-                "effect",
-                "21",
-                "--dry-run",
-                "--transport",
-                "wireless",
-                "--json",
-            ],
-            2,
-        ),
         (vec!["lighting", "static", "#89b4fa", "--json"], 2),
         (
             vec!["status", "--apply", "--review", "unused.json", "--json"],
@@ -116,7 +94,7 @@ fn json_stdout_and_exit_status_are_a_client_contract() {
                 "lighting",
                 "static",
                 "#89b4fa",
-                "--dry-run",
+                "--apply",
                 "--transport",
                 "wireless",
                 "--json",
@@ -151,7 +129,7 @@ fn json_stdout_and_exit_status_are_a_client_contract() {
 }
 
 #[test]
-fn wireless_color_dry_run_emits_only_output_frames_without_discovery() {
+fn wireless_color_dry_run_emits_one_output_frame_without_discovery() {
     let output = Command::new(env!("CARGO_BIN_EXE_aulaf75ctl"))
         .args([
             "lighting",
@@ -172,12 +150,6 @@ fn wireless_color_dry_run_emits_only_output_frames_without_discovery() {
     assert!(json["lighting"].get("packet_hex").is_none());
     assert!(json["lighting"].get("required_model").is_none());
     let packets = json["lighting"]["packets_hex"].as_array().unwrap();
-    assert_eq!(packets.len(), 10);
-    assert!(packets.iter().all(|p| p.as_str().unwrap().len() == 40));
-    assert!(
-        packets[0]
-            .as_str()
-            .unwrap()
-            .starts_with("13880a001e89b4fa7e")
-    );
+    assert_eq!(packets[0], "138801002389b4fa0000000000000000000000f6");
+    assert_eq!(packets.len(), 1);
 }

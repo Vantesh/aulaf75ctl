@@ -328,13 +328,15 @@ impl Session {
                 "Active lighting mode is unknown",
             )
         })?;
-        if let Some(record) = &self.record {
-            if record.instance != self.instance {
-                return Err(state_error(
-                    "restoration_instance_changed",
-                    "USB re-enumeration, reboot or another device invalidated session restoration; use an explicitly reviewed lighting effect command",
-                ));
-            }
+        let record = self.record.as_ref().filter(|r| r.instance == self.instance);
+        if record.is_none() && self.record.is_some() && !(action == Action::Off && current.id != 0)
+        {
+            return Err(state_error(
+                "restoration_instance_changed",
+                "USB re-enumeration, reboot or another device invalidated session restoration; use an explicitly reviewed lighting effect command",
+            ));
+        }
+        if let Some(record) = record {
             if matches!(record.phase, Phase::OffPending | Phase::OnPending) {
                 return Err(state_error(
                     "restoration_interrupted",
@@ -351,9 +353,7 @@ impl Session {
                 self.check_off_state(record, config, matrix)?;
             }
         }
-        let target = self
-            .record
-            .as_ref()
+        let target = record
             .filter(|r| r.phase == Phase::OffVerified)
             .map(|r| Effect::from_id(r.previous_effect))
             .transpose()?;
@@ -375,14 +375,10 @@ impl Session {
             "already_on"
         } else if action == Action::Off && current.id != 0 {
             "will_save"
-        } else if self
-            .record
-            .as_ref()
-            .is_some_and(|r| r.phase == Phase::OnVerified)
-        {
+        } else if record.is_some_and(|r| r.phase == Phase::OnVerified) {
             "consumed"
         } else {
-            self.record.as_ref().map_or("missing", |r| r.phase.status())
+            record.map_or("missing", |r| r.phase.status())
         };
         plan.power = Some(Plan {
             action,

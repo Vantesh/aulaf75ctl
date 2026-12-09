@@ -9,36 +9,51 @@ use crate::{
 pub const HELP: &str = "aulaf75ctl — AULA F75 wired / 2.4 GHz lighting control (Linux)
 
 Usage: aulaf75ctl [--json] [--transport wired|wireless] <devices|status>
+       aulaf75ctl [--json] battery [--transport wireless]
+       aulaf75ctl [--json] [--transport wired|wireless] keymap
+       aulaf75ctl sleep <60|120|never> --dry-run [--details --json]
+       aulaf75ctl sleep <60|120|never> --apply --review <dry-run.json> [--json]
        aulaf75ctl [--json] [--transport wired|wireless] lighting color '#RRGGBB' [--dry-run]
-       aulaf75ctl [--json] [--transport wired] lighting static '#RRGGBB' --dry-run
-       aulaf75ctl [--json] lighting static '#RRGGBB' --apply --review <dry-run.json>
-       aulaf75ctl [--json] lighting effect <name|id> --dry-run [--details] --transport wired
-       aulaf75ctl [--json] lighting effect <name|id> --apply --review <dry-run.json> --transport wired
-       aulaf75ctl [--json] lighting brightness <0-9> --dry-run [--details] --transport wired
-       aulaf75ctl [--json] lighting brightness <0-9> --apply --review <dry-run.json> --transport wired
-       aulaf75ctl [--json] lighting speed <0-4> --dry-run [--details] --transport wired
-       aulaf75ctl [--json] lighting speed <0-4> --apply --review <dry-run.json> --transport wired
-       aulaf75ctl [--json] lighting palette <name|0-7> --dry-run [--details] --transport wired
-       aulaf75ctl [--json] lighting palette <name|0-7> --apply --review <dry-run.json> --transport wired
+       aulaf75ctl [--json] [--transport wired|wireless] lighting static '#RRGGBB' [--key <0-125>] --dry-run [--details]
+       aulaf75ctl [--json] [--transport wired|wireless] lighting static '#RRGGBB' [--key <0-125>] --apply --review <dry-run.json>
+       aulaf75ctl [--json] [--transport wired|wireless] lighting keys <key=#RRGGBB|slot:N=#RRGGBB>... --dry-run [--details]
+       aulaf75ctl [--json] [--transport wired|wireless] lighting keys <assignment>... --apply --review <dry-run.json>
+       aulaf75ctl [--transport wired|wireless] lighting export
+       aulaf75ctl [--json] [--transport wired|wireless] lighting restore <layout.json> --dry-run [--details]
+       aulaf75ctl [--json] [--transport wired|wireless] lighting restore <layout.json> --apply --review <dry-run.json>
+       aulaf75ctl [--json] [--transport wired|wireless] lighting effect <name|id> --dry-run [--details]
+       aulaf75ctl [--json] [--transport wired|wireless] lighting effect <name|id> --apply [--review <dry-run.json>]
+       aulaf75ctl [--json] [--transport wired|wireless] lighting brightness <0-9> --dry-run [--details]
+       aulaf75ctl [--json] [--transport wired|wireless] lighting brightness <0-9> --apply [--review <dry-run.json>]
+       aulaf75ctl [--json] [--transport wired|wireless] lighting speed <0-4> --dry-run [--details]
+       aulaf75ctl [--json] [--transport wired|wireless] lighting speed <0-4> --apply [--review <dry-run.json>]
+       aulaf75ctl [--json] [--transport wired|wireless] lighting palette <name|0-7> --dry-run [--details]
+       aulaf75ctl [--json] [--transport wired|wireless] lighting palette <name|0-7> --apply [--review <dry-run.json>]
        aulaf75ctl --help
        aulaf75ctl [--json] lighting <off|on> --dry-run [--details] --transport wired
-       aulaf75ctl [--json] lighting <off|on> --apply --review <dry-run.json> --transport wired
+       aulaf75ctl [--json] lighting <off|on> --apply [--review <dry-run.json>] --transport wired
        aulaf75ctl indicator status --transport wired [--json]
        aulaf75ctl indicator mode <off|blinking|slow-blinking|fixed-on> --transport wired --dry-run [--details --json]
-       aulaf75ctl indicator mode <mode> --transport wired --apply --review <dry-run.json> [--json]
+       aulaf75ctl indicator mode <mode> --transport wired --apply [--review <dry-run.json>] [--json]
        aulaf75ctl --version
 
 devices   Passive USB HID discovery; sends no protocol requests
 status    Validate/read configuration over USB or the 2.4 GHz receiver
+battery   Read the estimated battery percentage over the 2.4 GHz receiver
+keymap    Read the Base and Fn layers without changing key bindings
+sleep     Set the 2.4 GHz receiver sleep timeout (seconds or never)
 --json    Emit one schema-versioned JSON object; diagnostics go to stderr
 --dry-run Color preview: hardware-free packet; persistent lighting: read-only device-backed diff
 --details Include full persistent lighting review data and packets (requires --json)
 
-Color preview sends wired 0x08 or fragmented wireless 0x88 after mode checks.
+Color preview sends wired 0x08 or wireless 0x88 after mode checks.
 The preview may be transient; its physical behavior is unverified. Unknown modes are rejected.
-Persistent lighting apply requires a matching review and snapshot before writes.
+Persistent changes require --apply and save a snapshot before writing.
+Stored RGB writes (static, keys, restore) require a matching review.
+Lighting export emits a standalone RGB layout JSON file.
 Native effect/brightness/speed/palette commands also accept --transport wireless.
-Wireless static RGB, self-defined selection, indicator and session On/Off are unverified/disabled.
+Wireless static RGB edits the stored colors without changing the active effect.
+Wireless stored RGB requires Self-defined mode. Indicator and session On/Off are wired-only.
 Without a selection, persistent commands prefer wired, then a single receiver.
 Wired color changes retain Studio's effect refresh; identical requests skip writes.
 Default output is concise; --dry-run --details --json creates an applicable review.
@@ -61,18 +76,15 @@ Run as your normal desktop user, never with sudo.";
 pub enum Command {
     Devices,
     Status,
+    Battery,
     IndicatorStatus,
-    Indicator(IndicatorMode),
+    ExportRgb,
+    Keymap,
     Color(Color),
-    Static(Color),
-    Effect(Effect),
-    Brightness(Brightness),
-    Speed(Speed),
-    Palette(Palette),
-    Power(crate::power::Action),
+    Plan(LightingRequest),
     Apply {
         request: LightingRequest,
-        review: PathBuf,
+        review: Option<PathBuf>,
     },
     Help,
     Version,
@@ -91,6 +103,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
     let mut apply = false;
     let mut review = None;
     let mut details = false;
+    let mut key = None;
     let json = args.iter().any(|arg| arg == "--json");
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -106,6 +119,19 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                 ));
             }
             "--dry-run" if !dry_run => dry_run = true,
+            "--key" if key.is_none() => {
+                key = Some(
+                    args.next()
+                        .and_then(|arg| arg.parse::<u8>().ok())
+                        .filter(|&n| n < 126)
+                        .ok_or_else(|| {
+                            Error::new(
+                                "invalid_key",
+                                "Expected --key followed by an LED slot from 0 to 125",
+                            )
+                        })?,
+                );
+            }
             "--transport" if transport.is_none() => {
                 transport = Some(match args.next().map(String::as_str) {
                     Some("wired") => Transport::Wired,
@@ -147,47 +173,76 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             _ => positional.push(arg.as_str()),
         }
     }
-    let persistent = matches!(
-        positional.as_slice(),
-        [
-            "lighting",
-            "static" | "effect" | "brightness" | "speed" | "palette",
-            _
-        ] | ["lighting", "off" | "on"]
-            | ["indicator", "mode", _]
-    );
-    if details && (!dry_run || !json || !persistent) {
+    if key.is_some() && !matches!(positional.as_slice(), ["lighting", "static", _]) {
         return Err(Error::new(
             "invalid_arguments",
-            "--details is only valid for persistent lighting --dry-run --json",
+            "--key is only valid for lighting static",
         ));
     }
-    let command = if persistent {
-        let request = match positional.as_slice() {
-            ["indicator", "mode", value] => {
-                LightingRequest::Indicator(IndicatorMode::parse(value)?)
+    let request = match positional.as_slice() {
+        ["indicator", "mode", value] => {
+            Some(LightingRequest::Indicator(IndicatorMode::parse(value)?))
+        }
+        ["lighting", "static", value] => {
+            let color = Color::parse(value)?;
+            Some(match key {
+                Some(key) => LightingRequest::StaticKey(key, color),
+                None => LightingRequest::Static(color),
+            })
+        }
+        ["lighting", "restore", path] => {
+            if !dry_run && !(apply && review.is_some()) {
+                return Err(Error::new(
+                    "approval_required",
+                    "RGB restore requires --dry-run or --apply --review <dry-run.json>",
+                ));
             }
-            ["lighting", "static", value] => LightingRequest::Static(Color::parse(value)?),
-            ["lighting", "effect", value] => LightingRequest::Effect(Effect::parse(value)?),
-            ["lighting", "brightness", value] => {
-                LightingRequest::Brightness(Brightness::parse(value)?)
+            Some(LightingRequest::RestoreRgb(crate::rgb_layout::load(
+                path.as_ref(),
+            )?))
+        }
+        ["lighting", "keys", assignments @ ..] if !assignments.is_empty() => Some(
+            LightingRequest::EditRgb(crate::rgb_layout::parse_edits(assignments)?),
+        ),
+        ["lighting", "effect", value] => Some(LightingRequest::Effect(Effect::parse(value)?)),
+        ["sleep", value] => {
+            if transport == Some(Transport::Wired) {
+                return Err(Error::new(
+                    "unsupported_transport",
+                    "Sleep timeout is available only over the 2.4 GHz receiver",
+                ));
             }
-            ["lighting", "speed", value] => LightingRequest::Speed(Speed::parse(value)?),
-            ["lighting", "palette", value] => LightingRequest::Palette(Palette::parse(value)?),
-            ["lighting", "off"] => LightingRequest::Power(crate::power::Action::Off),
-            ["lighting", "on"] => LightingRequest::Power(crate::power::Action::On),
-            _ => unreachable!("persistent command shape checked above"),
-        };
+            transport = Some(Transport::Wireless);
+            Some(LightingRequest::SleepTimeout(
+                crate::protocol::SleepTimeout::parse(value)?,
+            ))
+        }
+        ["lighting", "brightness", value] => {
+            Some(LightingRequest::Brightness(Brightness::parse(value)?))
+        }
+        ["lighting", "speed", value] => Some(LightingRequest::Speed(Speed::parse(value)?)),
+        ["lighting", "palette", value] => Some(LightingRequest::Palette(Palette::parse(value)?)),
+        ["lighting", "off"] => Some(LightingRequest::Power(crate::power::Action::Off)),
+        ["lighting", "on"] => Some(LightingRequest::Power(crate::power::Action::On)),
+        _ => None,
+    };
+    if details && (!dry_run || !json || request.is_none()) {
+        return Err(Error::new(
+            "invalid_arguments",
+            "--details is only valid for persistent changes with --dry-run --json",
+        ));
+    }
+    let command = if let Some(request) = request {
         if transport == Some(Transport::Wireless) {
-            crate::wireless::require_supported(request)?;
+            crate::wireless::require_supported(&request)?;
         }
         if apply && !dry_run {
-            let review = review.take().ok_or_else(|| {
-                Error::new(
+            if request.requires_review() && review.is_none() {
+                return Err(Error::new(
                     "approval_required",
-                    "--apply requires --review <dry-run.json>; no hardware was opened",
-                )
-            })?;
+                    "This command requires --apply --review <dry-run.json>; no hardware was opened",
+                ));
+            }
             return Ok(Options {
                 command: Command::Apply { request, review },
                 transport,
@@ -197,22 +252,26 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
         if !dry_run {
             return Err(Error::new(
                 "approval_required",
-                "Use --dry-run to review changes, or explicitly --apply --review <dry-run.json>; no hardware was opened",
+                "Use --dry-run to preview changes or explicitly use --apply; no hardware was opened",
             ));
         }
-        match request {
-            LightingRequest::Indicator(mode) => Command::Indicator(mode),
-            LightingRequest::Static(color) => Command::Static(color),
-            LightingRequest::Effect(effect) => Command::Effect(effect),
-            LightingRequest::Brightness(level) => Command::Brightness(level),
-            LightingRequest::Speed(level) => Command::Speed(level),
-            LightingRequest::Palette(palette) => Command::Palette(palette),
-            LightingRequest::Power(action) => Command::Power(action),
-        }
+        Command::Plan(request)
     } else {
         match positional.as_slice() {
             ["devices"] => Command::Devices,
             ["status"] => Command::Status,
+            ["lighting", "export"] => Command::ExportRgb,
+            ["keymap"] => Command::Keymap,
+            ["battery"] => {
+                if transport == Some(Transport::Wired) {
+                    return Err(Error::new(
+                        "unsupported_transport",
+                        "Battery status is available only over the 2.4 GHz receiver",
+                    ));
+                }
+                transport = Some(Transport::Wireless);
+                Command::Battery
+            }
             ["indicator", "status"] => {
                 if transport == Some(Transport::Wireless) {
                     return Err(Error::new(
@@ -227,7 +286,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
             _ => {
                 return Err(Error::new(
                     "invalid_arguments",
-                    "Expected devices, status, indicator status/mode, or lighting color/static/effect/brightness/speed/palette/off/on; see --help",
+                    "Unknown command; see --help for the supported commands",
                 ));
             }
         }
@@ -235,25 +294,13 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
     if apply || review.is_some() {
         return Err(Error::new(
             "invalid_arguments",
-            "--apply and --review are only valid together for persistent lighting, without --dry-run",
+            "--apply is only valid for persistent changes without --dry-run; --review requires --apply",
         ));
     }
-    if dry_run
-        && !matches!(
-            command,
-            Command::Color(_)
-                | Command::Static(_)
-                | Command::Effect(_)
-                | Command::Brightness(_)
-                | Command::Speed(_)
-                | Command::Palette(_)
-                | Command::Power(_)
-                | Command::Indicator(_)
-        )
-    {
+    if dry_run && !matches!(command, Command::Color(_) | Command::Plan(_)) {
         return Err(Error::new(
             "invalid_arguments",
-            "--dry-run is only valid for lighting color, static, effect, brightness, speed, palette, off or on",
+            "--dry-run is only valid for color preview and persistent changes",
         ));
     }
     Ok(Options {
@@ -268,9 +315,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wireless_native_commands_keep_the_same_validation_and_review_contract() {
+    fn sleep_selects_receiver_and_requires_review_for_apply() {
+        let parse_args =
+            |args: &[&str]| parse(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        for value in ["60", "120", "never"] {
+            let options = parse_args(&["sleep", value, "--dry-run"]).unwrap();
+            assert_eq!(options.transport, Some(Transport::Wireless));
+            assert!(matches!(
+                options.command,
+                Command::Plan(LightingRequest::SleepTimeout(_))
+            ));
+        }
+        for (args, code) in [
+            (&["sleep", "90", "--dry-run"][..], "invalid_sleep_timeout"),
+            (
+                &["sleep", "60", "--transport", "wired", "--dry-run"][..],
+                "unsupported_transport",
+            ),
+            (&["sleep", "never", "--apply"][..], "approval_required"),
+        ] {
+            assert_eq!(parse_args(args).err().unwrap().code, code);
+        }
+    }
+
+    #[test]
+    fn battery_selects_the_receiver_and_rejects_wired() {
+        let parse_args =
+            |args: &[&str]| parse(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        for args in [
+            &["battery"][..],
+            &["battery", "--transport", "wireless"][..],
+        ] {
+            let options = parse_args(args).unwrap();
+            assert_eq!(options.command, Command::Battery);
+            assert_eq!(options.transport, Some(Transport::Wireless));
+        }
+        assert_eq!(
+            parse_args(&["battery", "--transport", "wired"])
+                .err()
+                .unwrap()
+                .code,
+            "unsupported_transport"
+        );
+    }
+
+    #[test]
+    fn wireless_lighting_commands_apply_with_or_without_review() {
         for (command, value) in [
             ("effect", "rainbow"),
+            ("effect", "21"),
             ("brightness", "4"),
             ("speed", "2"),
             ("palette", "green"),
@@ -313,7 +406,10 @@ mod tests {
                 "--apply",
             ]
             .map(String::from);
-            assert_eq!(parse(&args).err().unwrap().code, "approval_required");
+            assert!(matches!(
+                parse(&args).unwrap().command,
+                Command::Apply { review: None, .. }
+            ));
         }
         let args = [
             "lighting",
@@ -328,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn indicator_commands_require_exact_names_and_wired_review() {
+    fn indicator_commands_require_exact_names_and_wired_transport() {
         let args = ["indicator", "status", "--transport", "wired", "--json"].map(String::from);
         assert_eq!(parse(&args).unwrap().command, Command::IndicatorStatus);
         for (name, mode) in [
@@ -348,14 +444,17 @@ mod tests {
                 "wired",
             ]
             .map(String::from);
-            assert_eq!(parse(&args).unwrap().command, Command::Indicator(mode));
+            assert_eq!(
+                parse(&args).unwrap().command,
+                Command::Plan(LightingRequest::Indicator(mode))
+            );
             let args =
                 ["indicator", "mode", name, "--apply", "--review", "r.json"].map(String::from);
             assert_eq!(
                 parse(&args).unwrap().command,
                 Command::Apply {
                     request: LightingRequest::Indicator(mode),
-                    review: PathBuf::from("r.json")
+                    review: Some(PathBuf::from("r.json"))
                 }
             );
         }
@@ -375,7 +474,6 @@ mod tests {
         }
         for args in [
             vec!["indicator", "mode", "off"],
-            vec!["indicator", "mode", "off", "--apply"],
             vec!["indicator", "mode", "off", "--review", "r.json"],
             vec!["indicator", "mode", "off", "--dry-run", "--details"],
             vec![
@@ -404,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn power_requires_operation_specific_wired_review_authorization() {
+    fn power_requires_explicit_apply_and_wired_transport() {
         for (name, action) in [
             ("off", crate::power::Action::Off),
             ("on", crate::power::Action::On),
@@ -419,18 +517,20 @@ mod tests {
                 "wired",
             ]
             .map(String::from);
-            assert_eq!(parse(&args).unwrap().command, Command::Power(action));
+            assert_eq!(
+                parse(&args).unwrap().command,
+                Command::Plan(LightingRequest::Power(action))
+            );
             let args = ["lighting", name, "--apply", "--review", "r.json"].map(String::from);
             assert_eq!(
                 parse(&args).unwrap().command,
                 Command::Apply {
                     request: LightingRequest::Power(action),
-                    review: PathBuf::from("r.json")
+                    review: Some(PathBuf::from("r.json"))
                 }
             );
             for args in [
                 vec!["lighting", name],
-                vec!["lighting", name, "--apply"],
                 vec!["lighting", name, "--review", "r.json"],
                 vec!["lighting", name, "--dry-run", "--details"],
                 vec![
@@ -470,7 +570,10 @@ mod tests {
                 "--json",
             ]
             .map(String::from);
-            assert_eq!(parse(&args).unwrap().command, Command::Palette(palette));
+            assert_eq!(
+                parse(&args).unwrap().command,
+                Command::Plan(LightingRequest::Palette(palette))
+            );
         }
         let args = [
             "lighting",
@@ -487,7 +590,7 @@ mod tests {
             parse(&args).unwrap().command,
             Command::Apply {
                 request: LightingRequest::Palette(Palette::parse("1").unwrap()),
-                review: PathBuf::from("r.json")
+                review: Some(PathBuf::from("r.json"))
             }
         );
         for value in [
@@ -511,7 +614,6 @@ mod tests {
         }
         for args in [
             vec!["lighting", "palette", "red"],
-            vec!["lighting", "palette", "red", "--apply"],
             vec!["lighting", "palette", "red", "--review", "r.json"],
             vec![
                 "lighting",
@@ -528,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn speed_is_bounded_and_reuses_wired_review_authorization() {
+    fn speed_is_bounded_and_requires_explicit_apply() {
         for value in ["0", "4"] {
             let args = [
                 "lighting",
@@ -541,7 +643,7 @@ mod tests {
             .map(String::from);
             assert_eq!(
                 parse(&args).unwrap().command,
-                Command::Speed(Speed::parse(value).unwrap())
+                Command::Plan(LightingRequest::Speed(Speed::parse(value).unwrap()))
             );
         }
         let args = [
@@ -559,7 +661,7 @@ mod tests {
             parse(&args).unwrap().command,
             Command::Apply {
                 request: LightingRequest::Speed(Speed::parse("2").unwrap()),
-                review: PathBuf::from("review.json")
+                review: Some(PathBuf::from("review.json"))
             }
         );
         for value in ["-1", "5", "255", "256", "2.5", "fast", "+2", ""] {
@@ -568,7 +670,6 @@ mod tests {
         }
         for args in [
             vec!["lighting", "speed", "2"],
-            vec!["lighting", "speed", "2", "--apply"],
             vec!["lighting", "speed", "2", "--review", "r.json"],
             vec![
                 "lighting",
@@ -585,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn brightness_is_bounded_and_requires_wired_review_authorization() {
+    fn brightness_is_bounded_and_requires_explicit_apply() {
         for value in ["0", "9"] {
             let args = [
                 "lighting",
@@ -600,7 +701,9 @@ mod tests {
             .map(String::from);
             assert_eq!(
                 parse(&args).unwrap().command,
-                Command::Brightness(Brightness::parse(value).unwrap())
+                Command::Plan(LightingRequest::Brightness(
+                    Brightness::parse(value).unwrap()
+                ))
             );
         }
         let args = [
@@ -618,7 +721,7 @@ mod tests {
             parse(&args).unwrap().command,
             Command::Apply {
                 request: LightingRequest::Brightness(Brightness::parse("5").unwrap()),
-                review: PathBuf::from("review.json")
+                review: Some(PathBuf::from("review.json"))
             }
         );
         for value in ["-1", "10", "256", "1.5", "five", "+5", ""] {
@@ -631,7 +734,6 @@ mod tests {
         }
         for args in [
             vec!["lighting", "brightness", "5"],
-            vec!["lighting", "brightness", "5", "--apply"],
             vec!["lighting", "brightness", "5", "--review", "r.json"],
             vec![
                 "lighting",
@@ -648,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn effect_selection_reuses_explicit_review_authorization_and_rejects_unknown_names() {
+    fn effect_selection_requires_explicit_apply_and_rejects_unknown_names() {
         let args = [
             "lighting",
             "effect",
@@ -662,7 +764,7 @@ mod tests {
         .map(String::from);
         assert_eq!(
             parse(&args).unwrap().command,
-            Command::Effect(Effect::from_id(3).unwrap())
+            Command::Plan(LightingRequest::Effect(Effect::from_id(3).unwrap()))
         );
         let args = [
             "lighting",
@@ -677,12 +779,11 @@ mod tests {
             parse(&args).unwrap().command,
             Command::Apply {
                 request: LightingRequest::Effect(Effect::from_id(18).unwrap()),
-                review: PathBuf::from("review.json")
+                review: Some(PathBuf::from("review.json"))
             }
         );
         for args in [
             vec!["lighting", "effect", "rainbow"],
-            vec!["lighting", "effect", "rainbow", "--apply"],
             vec![
                 "lighting",
                 "effect",
@@ -696,6 +797,21 @@ mod tests {
             vec!["lighting", "effect", "19", "--dry-run"],
         ] {
             assert!(parse(&args.into_iter().map(String::from).collect::<Vec<_>>()).is_err());
+        }
+    }
+
+    #[test]
+    fn wired_indicator_and_power_accept_direct_apply() {
+        for args in [
+            &["indicator", "mode", "off", "--apply"][..],
+            &["lighting", "off", "--apply"],
+            &["lighting", "on", "--apply"],
+        ] {
+            let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+            assert!(matches!(
+                parse(&args).unwrap().command,
+                Command::Apply { review: None, .. }
+            ));
         }
     }
 
@@ -715,7 +831,7 @@ mod tests {
             options.command,
             Command::Apply {
                 request: LightingRequest::Static(Color([255, 0, 0])),
-                review: PathBuf::from("review.json")
+                review: Some(PathBuf::from("review.json"))
             }
         );
         for args in [
@@ -738,16 +854,8 @@ mod tests {
                 "r.json",
                 "--dry-run",
             ],
-            vec![
-                "lighting",
-                "static",
-                "#89b4fa",
-                "--apply",
-                "--review",
-                "r.json",
-                "--transport",
-                "wireless",
-            ],
+            vec!["lighting", "static", "#89b4fa", "--key", "126", "--dry-run"],
+            vec!["lighting", "color", "#89b4fa", "--key", "1", "--dry-run"],
         ] {
             assert!(parse(&args.into_iter().map(String::from).collect::<Vec<_>>()).is_err());
         }
@@ -762,7 +870,27 @@ mod tests {
         .map(String::from);
         assert_eq!(
             parse(&detailed).unwrap().command,
-            Command::Static(Color([255, 0, 0]))
+            Command::Plan(LightingRequest::Static(Color([255, 0, 0])))
+        );
+        let args = [
+            "lighting",
+            "static",
+            "#ff0000",
+            "--key",
+            "125",
+            "--transport",
+            "wireless",
+            "--apply",
+            "--review",
+            "review.json",
+        ]
+        .map(String::from);
+        assert_eq!(
+            parse(&args).unwrap().command,
+            Command::Apply {
+                request: LightingRequest::StaticKey(125, Color([255, 0, 0])),
+                review: Some(PathBuf::from("review.json")),
+            }
         );
     }
 }

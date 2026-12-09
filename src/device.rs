@@ -50,6 +50,10 @@ pub struct Device {
     pub operation_state: Option<&'static str>,
     pub capabilities: Capabilities,
     pub configuration: Option<Configuration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery: Option<crate::wireless::Battery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keymap: Option<crate::keymap::Keymap>,
     pub model: Option<protocol::Model>,
     pub model_error: Option<Error>,
     pub error: Option<Error>,
@@ -132,6 +136,8 @@ fn discover_at(root: &Path, nodes: &Path, filter: Option<Transport>) -> Result<V
                 lighting_power: false,
             },
             configuration: None,
+            battery: None,
+            keymap: None,
             model: None,
             model_error: None,
             error: (!verified).then(|| {
@@ -207,7 +213,7 @@ fn inspect_with(devices: &mut [Device], mut read: impl FnMut(&Device) -> Result<
                     Some(Err(error)) => device.model_error = Some(error),
                     None => {}
                 }
-                update_brightness_capability(device);
+                update_lighting_capabilities(device);
             }
             Err(error) => {
                 device.state = "unavailable";
@@ -509,7 +515,11 @@ fn read_report(file: &File, kind: ReadReport) -> Result<Vec<u8>, Error> {
         ReadReport::Model => protocol::model_request(),
         ReadReport::StaticMatrix => protocol::matrix_request(),
     };
-    send_report(file, &request)?;
+    exchange_report(file, &request)
+}
+
+fn exchange_report(file: &File, request: &[u8; REPORT_LEN]) -> Result<Vec<u8>, Error> {
+    send_report(file, request)?;
     let mut reply = [0; REPORT_LEN];
     reply[0] = 6;
     // SAFETY: Live fd, initialized report ID, and a correctly sized writable buffer.
@@ -522,6 +532,32 @@ fn read_report(file: &File, kind: ReadReport) -> Result<Vec<u8>, Error> {
         .get(..length)
         .ok_or_else(|| Error::new("malformed_reply", "Oversized HID reply"))?;
     Ok(bytes.to_vec())
+}
+
+pub fn read_keymap(devices: &mut [Device]) -> Result<(), Error> {
+    let device = &mut devices[control_target(devices)?];
+    let _guard = command_lock()?;
+    let file = open_control(device)?;
+    let layers = if device.transport == Transport::Wireless {
+        let mut io = Radio(&file);
+        crate::keymap::Keymap::read(|layer| {
+            crate::wireless::read(&mut io, crate::wireless::Read::Keymap(layer))
+        })?
+    } else {
+        device.model = Some(protocol::require_f75_model(&read_report(
+            &file,
+            ReadReport::Model,
+        )?)?);
+        crate::keymap::Keymap::read(|layer| {
+            let reply = exchange_report(&file, &protocol::keymap_request(layer))?;
+            Ok(protocol::parse_keymap(&reply, layer)?.to_vec())
+        })?
+    };
+    device.keymap = Some(layers);
+    device.protocol_verified = true;
+    device.keyboard_connected = Some(true);
+    device.state = "verified_read_only";
+    Ok(())
 }
 
 fn preview_target(devices: &[Device]) -> Result<usize, Error> {
@@ -585,6 +621,17 @@ fn read_wireless(device: &Device) -> Result<Configuration, Error> {
     let mut io = Radio(&file);
     let bytes = crate::wireless::read(&mut io, crate::wireless::Read::Configuration)?;
     crate::wireless::parse_config(&bytes)
+}
+
+pub fn read_battery(devices: &mut [Device]) -> Result<(), Error> {
+    let index = control_target(devices)?;
+    let _guard = command_lock()?;
+    let device = &mut devices[index];
+    let file = open_control(device)?;
+    device.battery = Some(crate::wireless::battery(&mut Radio(&file))?);
+    device.state = "battery_read";
+    device.protocol_verified = true;
+    Ok(())
 }
 
 struct Radio<'a>(&'a File);
@@ -704,9 +751,26 @@ pub fn preview_color(devices: &mut [Device], color: protocol::Color) -> Result<(
 
 // Only read requests reach hidraw here. Prepared 0x06/0x04 reports are data for
 // review, not input to the send_report allowlist.
+pub fn export_rgb(devices: &[Device]) -> Result<crate::rgb_layout::Layout, Error> {
+    let device = &devices[control_target(devices)?];
+    let _guard = command_lock()?;
+    let file = open_control(device)?;
+    let matrix = if device.transport == Transport::Wireless {
+        let mut io = Radio(&file);
+        crate::wireless::read(&mut io, crate::wireless::Read::Configuration)?;
+        crate::wireless::read_report(&mut io, ReadReport::StaticMatrix)?
+    } else {
+        protocol::require_f75_model(&read_report(&file, ReadReport::Model)?)?;
+        read_report(&file, ReadReport::StaticMatrix)?
+    };
+    Ok(crate::rgb_layout::Layout::from_matrix(
+        protocol::parse_matrix(&matrix)?,
+    ))
+}
+
 pub fn prepare_lighting(
     devices: &mut [Device],
-    request: protocol::LightingRequest,
+    request: &protocol::LightingRequest,
 ) -> Result<protocol::LightingPlan, Error> {
     let index = control_target(devices)?;
     let _guard = command_lock()?;
@@ -724,7 +788,7 @@ pub fn prepare_lighting(
         device.keyboard_connected = Some(true);
         device.capabilities.read_configuration = true;
         device.state = "verified_read_only";
-        update_brightness_capability(device);
+        update_lighting_capabilities(device);
         return Ok(plan);
     }
     let file = open_wired(device)?;
@@ -750,7 +814,7 @@ pub fn prepare_lighting(
             return Err(error);
         }
     }
-    update_brightness_capability(device);
+    update_lighting_capabilities(device);
     let matrix = read_report(&file, ReadReport::StaticMatrix)?;
     if let Some(action) = request.power() {
         let instance = verify_instance(device, &file)?;
@@ -766,8 +830,8 @@ pub fn prepare_lighting(
 
 pub fn apply_lighting(
     devices: &mut [Device],
-    request: protocol::LightingRequest,
-    review: &serde_json::Value,
+    request: &protocol::LightingRequest,
+    review: Option<&serde_json::Value>,
 ) -> crate::static_write::ApplyResult {
     let mut rejected = crate::static_write::ApplyResult::new(request);
     rejected.failed_step = Some("device_validation");
@@ -836,7 +900,7 @@ fn record_static_result(device: &mut Device, result: &mut crate::static_write::A
     device.configuration = result.configuration.take();
     device.protocol_verified = device.configuration.is_some();
     device.capabilities.read_configuration = device.protocol_verified;
-    update_brightness_capability(device);
+    update_lighting_capabilities(device);
     device.keyboard_connected = device.protocol_verified.then_some(true);
     device.state = if result.error.is_none() && result.no_op {
         "static_no_op_verified"
@@ -892,6 +956,15 @@ fn record_static_result(device: &mut Device, result: &mut crate::static_write::A
             "indicator_readback_verified_unobserved"
         });
     }
+    if result.requested_sleep_timeout_seconds.is_some() {
+        device.operation_state = Some(if result.error.is_some() {
+            "sleep_timeout_apply_failed"
+        } else if result.no_op {
+            "sleep_timeout_no_op_verified"
+        } else {
+            "sleep_timeout_readback_verified_unobserved"
+        });
+    }
     if let Some(power) = &result.power {
         device.operation_state = Some(match (power.action, result.error.is_some(), result.no_op) {
             (crate::power::Action::Off, true, _) => "power_off_failed",
@@ -904,8 +977,20 @@ fn record_static_result(device: &mut Device, result: &mut crate::static_write::A
     }
 }
 
-fn update_brightness_capability(device: &mut Device) {
-    if device.transport == Transport::Wireless {
+fn update_lighting_capabilities(device: &mut Device) {
+    let wireless = device.transport == Transport::Wireless;
+    let verified_interface =
+        device.interface_verified && device.interface_number == Some(1) && device.protocol_verified;
+    let wired_f75 = !wireless
+        && device.usb_id == "258a:010c"
+        && device.model.as_ref().is_some_and(|m| m.matches_expected);
+    device.capabilities.static_color = verified_interface
+        && (wired_f75 || (wireless && device.usb_id == "3554:fa09"))
+        && device
+            .configuration
+            .as_ref()
+            .is_some_and(|c| protocol::validate_stored_rgb_config(c, wireless).is_ok());
+    if wireless {
         device.capabilities.brightness = device.protocol_verified
             && device.configuration.as_ref().is_some_and(|c| {
                 protocol::brightness_offset(c).is_ok()
@@ -913,23 +998,15 @@ fn update_brightness_capability(device: &mut Device) {
             });
         return;
     }
-    device.capabilities.lighting_power = device.transport == Transport::Wired
-        && device.interface_verified
-        && device.interface_number == Some(1)
-        && device.usb_id == "258a:010c"
-        && device.protocol_verified
-        && device.model.as_ref().is_some_and(|m| m.matches_expected)
+    device.capabilities.lighting_power = verified_interface
+        && wired_f75
         && device.instance.is_some()
         && device
             .configuration
             .as_ref()
             .is_some_and(|c| c.active_effect.is_some());
-    device.capabilities.brightness = device.transport == Transport::Wired
-        && device.usb_id == "258a:010c"
-        && device.interface_verified
-        && device.interface_number == Some(1)
-        && device.protocol_verified
-        && device.model.as_ref().is_some_and(|m| m.matches_expected)
+    device.capabilities.brightness = verified_interface
+        && wired_f75
         && device
             .configuration
             .as_ref()
@@ -1164,26 +1241,15 @@ mod tests {
             devices,
             error: None,
             lighting: None,
-            static_plan: None,
-            static_result: None,
-            effect_plan: None,
-            effect_result: None,
-            brightness_plan: None,
-            brightness_result: None,
-            speed_plan: None,
-            speed_result: None,
-            palette_plan: None,
-            palette_result: None,
-            power_plan: None,
-            power_result: None,
-            indicator_plan: None,
-            indicator_result: None,
+            plan: None,
+            apply: None,
+            layout: None,
         };
         let mut inspections = 0;
         let ambiguous = apply_lighting(
             &mut report.devices,
-            protocol::LightingRequest::Power(crate::power::Action::Off),
-            &serde_json::json!({}),
+            &protocol::LightingRequest::Power(crate::power::Action::Off),
+            None,
         );
         assert_eq!(ambiguous.error.unwrap().code, "ambiguous_device");
         for command in [crate::cli::Command::Devices, crate::cli::Command::Status] {
@@ -1266,9 +1332,16 @@ mod tests {
         reply[18] = 21;
         reply[102] = 9;
         reply[134..136].copy_from_slice(&[0x5a, 0xa5]);
+        for (mode, supported) in [([0, 1], false), ([1, 1], false), ([1, 21], true)] {
+            reply[17..19].copy_from_slice(&mode);
+            inspect_with(&mut receivers, |_| {
+                crate::wireless::parse_config(&reply[8..136]).map(|c| (c, None))
+            });
+            assert_eq!(receivers[0].capabilities.static_color, supported);
+        }
         let mut model = protocol::model_request();
         model[8..14].copy_from_slice(&protocol::F75_MODEL);
-        let mut result = crate::static_write::ApplyResult::new(protocol::LightingRequest::Static(
+        let mut result = crate::static_write::ApplyResult::new(&protocol::LightingRequest::Static(
             protocol::Color([137, 180, 250]),
         ));
         result.configuration = Some(protocol::parse_config(&reply).unwrap());
@@ -1281,6 +1354,7 @@ mod tests {
         assert_eq!(json["keyboard_connected"], true);
         assert_eq!(json["configuration"]["lighting_mode"], "per_key");
         assert_eq!(json["capabilities"]["brightness"], true);
+        assert_eq!(json["capabilities"]["static_color"], true);
         assert_eq!(json["capabilities"]["brightness_visual_verified"], false);
         assert_eq!(json["model"]["identity"], "f75_cd");
         assert_eq!(json["state"], "static_no_op_verified");
@@ -1295,7 +1369,7 @@ mod tests {
             usb_ctime: 100,
             usb_ctime_ns: 12,
         });
-        update_brightness_capability(&mut report.devices[0]);
+        update_lighting_capabilities(&mut report.devices[0]);
         assert!(report.devices[0].capabilities.lighting_power);
         assert!(!result.visual_verified && !result.hardware_verified);
         reply[8 + 9] = 0;
@@ -1318,7 +1392,7 @@ mod tests {
             (false, true, "effect_apply_failed", "static_apply_failed"),
         ] {
             let mut effect = crate::static_write::ApplyResult::new(
-                protocol::LightingRequest::Effect(protocol::Effect::from_id(18).unwrap()),
+                &protocol::LightingRequest::Effect(protocol::Effect::from_id(18).unwrap()),
             );
             effect.configuration = Some(protocol::parse_config(&reply).unwrap());
             effect.no_op = no_op;
@@ -1341,7 +1415,7 @@ mod tests {
             (false, true, "brightness_apply_failed"),
         ] {
             let mut result = crate::static_write::ApplyResult::new(
-                protocol::LightingRequest::Brightness(protocol::Brightness::parse("5").unwrap()),
+                &protocol::LightingRequest::Brightness(protocol::Brightness::parse("5").unwrap()),
             );
             result.configuration = Some(protocol::parse_config(&reply).unwrap());
             result.model = Some(protocol::require_f75_model(&model).unwrap());
@@ -1362,7 +1436,7 @@ mod tests {
         }
         report.devices[0].model = None;
         let mut speed_result = crate::static_write::ApplyResult::new(
-            protocol::LightingRequest::Speed(protocol::Speed::parse("0").unwrap()),
+            &protocol::LightingRequest::Speed(protocol::Speed::parse("0").unwrap()),
         );
         speed_result.configuration = Some(protocol::parse_config(&reply).unwrap());
         record_static_result(&mut report.devices[0], &mut speed_result);
@@ -1373,7 +1447,7 @@ mod tests {
         assert!(report.devices[0].protocol_verified);
         assert!(!speed_result.visual_verified && !speed_result.hardware_verified);
         let mut palette_result = crate::static_write::ApplyResult::new(
-            protocol::LightingRequest::Palette(protocol::Palette::parse("green").unwrap()),
+            &protocol::LightingRequest::Palette(protocol::Palette::parse("green").unwrap()),
         );
         palette_result.configuration = Some(protocol::parse_config(&reply).unwrap());
         record_static_result(&mut report.devices[0], &mut palette_result);
@@ -1383,13 +1457,14 @@ mod tests {
         );
         assert!(report.devices[0].protocol_verified);
         assert!(!palette_result.visual_verified && !palette_result.hardware_verified);
-        update_brightness_capability(&mut report.devices[0]);
+        update_lighting_capabilities(&mut report.devices[0]);
         assert!(!report.devices[0].capabilities.brightness);
         assert!(!report.devices[0].capabilities.lighting_power);
+        assert!(!report.devices[0].capabilities.static_color);
         reply[8 + 10] = 0;
         report.devices[0].configuration = Some(protocol::parse_config(&reply).unwrap());
         report.devices[0].model = Some(protocol::require_f75_model(&model).unwrap());
-        update_brightness_capability(&mut report.devices[0]);
+        update_lighting_capabilities(&mut report.devices[0]);
         assert!(!report.devices[0].capabilities.brightness);
         fs::remove_dir_all(root).unwrap();
     }

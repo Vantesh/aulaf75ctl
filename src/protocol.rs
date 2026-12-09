@@ -4,6 +4,7 @@ use crate::Error;
 
 pub const REPORT_LEN: usize = 520;
 pub const CONFIG_LEN: usize = 128;
+pub const KEYMAP_LEN: usize = 504;
 pub const COMMAND_GAP: std::time::Duration = std::time::Duration::from_millis(50);
 pub const LIVE_RGB_LEN: usize = 378;
 pub const STATIC_RGB_LEN: usize = 384;
@@ -50,6 +51,30 @@ pub fn matrix_request() -> [u8; REPORT_LEN] {
     report
 }
 
+#[derive(Clone, Copy)]
+pub enum Layer {
+    Base = 0,
+    Fn = 1,
+}
+
+pub fn keymap_request(layer: Layer) -> [u8; REPORT_LEN] {
+    let mut report = [0; REPORT_LEN];
+    report[..8].copy_from_slice(&[6, 0x83, layer as u8, 0, 1, 0, 0, 2]);
+    report
+}
+
+pub fn parse_keymap(reply: &[u8], layer: Layer) -> Result<&[u8], Error> {
+    if !(8 + KEYMAP_LEN..=REPORT_LEN).contains(&reply.len())
+        || reply[..8] != keymap_request(layer)[..8]
+    {
+        return Err(Error::new(
+            "unexpected_keymap_reply",
+            "Keymap read has an invalid length or layer header",
+        ));
+    }
+    Ok(&reply[8..8 + KEYMAP_LEN])
+}
+
 pub fn color_frame(color: Color) -> [u8; REPORT_LEN] {
     let mut report = [0; REPORT_LEN];
     report[..8].copy_from_slice(&[6, 8, 0, 0, 1, 0, 0x7a, 1]);
@@ -75,6 +100,7 @@ pub fn validate_outgoing(report: &[u8]) -> Result<(), Error> {
     let allowed = match report[1] {
         0x84 => report == config_request(),
         0x82 => report == model_request(),
+        0x83 => report == keymap_request(Layer::Base) || report == keymap_request(Layer::Fn),
         0x86 => report == matrix_request(),
         8 => {
             report[..8] == [6, 8, 0, 0, 1, 0, 0x7a, 1]
@@ -108,12 +134,12 @@ pub fn require_f75_model(reply: &[u8]) -> Result<Model, Error> {
     Ok(model)
 }
 
+fn has_self_defined_mode(config: &Configuration) -> bool {
+    config.lighting_mode == "per_key" && config.mode_bytes[..2] == PER_KEY_MODE
+}
+
 pub fn require_preview_mode(config: &Configuration) -> Result<(), Error> {
-    if config.length != CONFIG_LEN
-        || !config.signature_valid
-        || config.lighting_mode != "per_key"
-        || config.mode_bytes[..2] != PER_KEY_MODE
-    {
+    if config.length != CONFIG_LEN || !config.signature_valid || !has_self_defined_mode(config) {
         return Err(Error::new(
             "unsupported_lighting_mode",
             "Volatile preview requires self-defined flag 1 and effect 21; it never switches modes or writes configuration",
@@ -123,6 +149,33 @@ pub fn require_preview_mode(config: &Configuration) -> Result<(), Error> {
 }
 
 pub const INDICATOR_OFFSET: usize = 0x12;
+pub const SLEEP_TIMEOUT_OFFSET: usize = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SleepTimeout(u8);
+
+impl SleepTimeout {
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        match value {
+            "never" => Ok(Self(0)),
+            "60" => Ok(Self(2)),
+            "120" => Ok(Self(4)),
+            _ => Err(Error::new(
+                "invalid_sleep_timeout",
+                "Expected sleep timeout 60, 120, or never",
+            )),
+        }
+    }
+
+    pub fn decode(value: u8) -> Option<u16> {
+        // shortcut: only locally verified settings, expand after checking more encodings.
+        matches!(value, 0 | 2 | 4).then_some(u16::from(value) * 30)
+    }
+
+    pub fn seconds(self) -> u16 {
+        u16::from(self.0) * 30
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -178,7 +231,10 @@ pub struct ChargingIndicator {
 
 #[derive(Debug, Serialize)]
 pub struct Configuration {
+    pub win_lock: Option<bool>,
+    pub knob_mode: Option<&'static str>,
     pub charging_indicator: ChargingIndicator,
+    pub sleep_timeout_seconds: Option<u16>,
     pub length: usize,
     pub signature_valid: bool,
     pub lighting_mode: &'static str,
@@ -372,22 +428,55 @@ impl Palette {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LightingRequest {
     Static(Color),
+    StaticKey(u8, Color),
+    RestoreRgb(Box<[u8; LIVE_RGB_LEN]>),
+    EditRgb(Vec<crate::rgb_layout::Edit>),
     Effect(Effect),
     Brightness(Brightness),
     Speed(Speed),
     Palette(Palette),
     Indicator(IndicatorMode),
+    SleepTimeout(SleepTimeout),
     Power(crate::power::Action),
 }
 
 impl LightingRequest {
-    pub fn command(self) -> &'static str {
+    pub fn is_stored_rgb(&self) -> bool {
+        matches!(
+            self,
+            Self::Static(_) | Self::StaticKey(..) | Self::RestoreRgb(_) | Self::EditRgb(_)
+        )
+    }
+
+    pub fn requires_review(&self) -> bool {
+        self.is_stored_rgb() || self.sleep_timeout().is_some()
+    }
+
+    pub fn result_key(&self) -> &'static str {
+        match self {
+            Self::Static(_) | Self::StaticKey(..) | Self::RestoreRgb(_) | Self::EditRgb(_) => {
+                "static_result"
+            }
+            Self::Effect(_) => "effect_result",
+            Self::Brightness(_) => "brightness_result",
+            Self::Speed(_) => "speed_result",
+            Self::Palette(_) => "palette_result",
+            Self::Indicator(_) => "indicator_result",
+            Self::SleepTimeout(_) => "sleep_timeout_result",
+            Self::Power(_) => "power_result",
+        }
+    }
+
+    pub fn command(&self) -> &'static str {
         match self {
             Self::Indicator(_) => "indicator_mode",
-            Self::Static(_) => "lighting_static",
+            Self::SleepTimeout(_) => "sleep_timeout",
+            Self::Static(_) | Self::StaticKey(..) => "lighting_static",
+            Self::RestoreRgb(_) => "lighting_restore",
+            Self::EditRgb(_) => "lighting_keys",
             Self::Effect(_) => "lighting_effect",
             Self::Brightness(_) => "lighting_brightness",
             Self::Speed(_) => "lighting_speed",
@@ -395,60 +484,79 @@ impl LightingRequest {
             Self::Power(action) => action.command(),
         }
     }
-    pub fn rgb(self) -> Option<[u8; 3]> {
+    pub fn rgb(&self) -> Option<[u8; 3]> {
         match self {
-            Self::Static(color) => Some(color.0),
+            Self::Static(color) | Self::StaticKey(_, color) => Some(color.0),
             _ => None,
         }
     }
-    pub fn effect(self) -> Option<Effect> {
-        match self {
+    pub fn key(&self) -> Option<u8> {
+        match *self {
+            Self::StaticKey(key, _) => Some(key),
+            _ => None,
+        }
+    }
+    pub fn effect(&self) -> Option<Effect> {
+        match *self {
             Self::Effect(effect) => Some(effect),
             _ => None,
         }
     }
-    pub fn brightness(self) -> Option<u8> {
-        match self {
+    pub fn brightness(&self) -> Option<u8> {
+        match *self {
             Self::Brightness(level) => Some(level.level()),
             _ => None,
         }
     }
-    pub fn speed(self) -> Option<u8> {
-        match self {
+    pub fn speed(&self) -> Option<u8> {
+        match *self {
             Self::Speed(level) => Some(level.level()),
             _ => None,
         }
     }
-    pub fn palette(self) -> Option<Palette> {
-        match self {
+    pub fn palette(&self) -> Option<Palette> {
+        match *self {
             Self::Palette(palette) => Some(palette),
             _ => None,
         }
     }
-    pub fn indicator(self) -> Option<IndicatorMode> {
-        match self {
+    pub fn indicator(&self) -> Option<IndicatorMode> {
+        match *self {
             Self::Indicator(mode) => Some(mode),
             _ => None,
         }
     }
-    pub fn power(self) -> Option<crate::power::Action> {
-        match self {
+    pub fn power(&self) -> Option<crate::power::Action> {
+        match *self {
             Self::Power(action) => Some(action),
             _ => None,
         }
     }
+    pub fn sleep_timeout(&self) -> Option<SleepTimeout> {
+        match *self {
+            Self::SleepTimeout(timeout) => Some(timeout),
+            _ => None,
+        }
+    }
     pub fn prepare(
-        self,
+        &self,
         config: &Configuration,
         matrix_reply: &[u8],
     ) -> Result<LightingPlan, Error> {
-        match self {
+        match *self {
             Self::Indicator(mode) => prepare_indicator(config, matrix_reply, mode),
             Self::Static(color) => prepare_static(config, matrix_reply, color),
+            Self::StaticKey(..) | Self::RestoreRgb(_) | Self::EditRgb(_) => {
+                prepare_stored_rgb(config, matrix_reply, self, false)
+            }
             Self::Effect(effect) => prepare_effect(config, matrix_reply, effect),
             Self::Brightness(level) => prepare_brightness(config, matrix_reply, level),
             Self::Speed(level) => prepare_speed(config, matrix_reply, level),
             Self::Palette(palette) => prepare_palette(config, matrix_reply, palette),
+            Self::SleepTimeout(_) => Err(Error::new(
+                "unsupported_transport",
+                "Sleep timeout is available only over the 2.4 GHz receiver",
+            )),
             Self::Power(_) => Err(Error::new(
                 "power_session_required",
                 "Session restoration context is required for Off/On",
@@ -522,6 +630,17 @@ pub fn parse_config_payload(config: &[u8]) -> Result<Configuration, Error> {
         .map(|c| PALETTE_NAMES[usize::from(c)])
         .unwrap_or("unknown");
     Ok(Configuration {
+        win_lock: match config[15] {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        },
+        knob_mode: match config[26] {
+            0 => Some("media"),
+            1 => Some("lighting"),
+            _ => None,
+        },
+        sleep_timeout_seconds: None,
         charging_indicator: ChargingIndicator {
             mode: IndicatorMode::from_value(config[INDICATOR_OFFSET]),
             value: config[INDICATOR_OFFSET],
@@ -582,6 +701,14 @@ pub struct LightingPlan {
     pub power: Option<crate::power::Plan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rgb: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edits: Option<Vec<crate::rgb_layout::Edit>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_sleep_timeout_seconds: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_sleep_timeout_seconds: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_effect: Option<Effect>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -663,6 +790,8 @@ impl LightingPlan {
     pub fn command(&self) -> &'static str {
         if let Some(power) = &self.power {
             power.action.command()
+        } else if self.requested_sleep_timeout_seconds.is_some() {
+            "sleep_timeout"
         } else if self.requested_indicator.is_some() {
             "indicator_mode"
         } else if self.requested_palette.is_some() {
@@ -673,6 +802,10 @@ impl LightingPlan {
             "lighting_brightness"
         } else if self.requested_effect.is_some() {
             "lighting_effect"
+        } else if self.rendering == "rgb_restore" {
+            "lighting_restore"
+        } else if self.edits.is_some() {
+            "lighting_keys"
         } else {
             "lighting_static"
         }
@@ -680,6 +813,8 @@ impl LightingPlan {
     pub fn plan_key(&self) -> &'static str {
         if self.power.is_some() {
             "power_plan"
+        } else if self.requested_sleep_timeout_seconds.is_some() {
+            "sleep_timeout_plan"
         } else if self.requested_indicator.is_some() {
             "indicator_plan"
         } else if self.requested_palette.is_some() {
@@ -741,50 +876,112 @@ pub fn prepare_static(
     matrix_reply: &[u8],
     color: Color,
 ) -> Result<LightingPlan, Error> {
+    prepare_stored_rgb(config, matrix_reply, &LightingRequest::Static(color), false)
+}
+
+pub fn validate_stored_rgb_config(config: &Configuration, wireless: bool) -> Result<(), Error> {
     if config.length != CONFIG_LEN
         || !config.signature_valid
         || config.bytes[126..] != [0x5a, 0xa5]
-        || config.lighting_mode == "unknown"
-        || config.bytes[9] > 1
-        || (config.effect_id == 21 && config.bytes[9] != 1)
-        || config.brightness.is_none()
-        || config.bytes[0x5e] > 9
-        || !config.speed_raw.is_some_and(|s| s <= 4)
-        || !config.color_index_raw.is_some_and(|c| c <= 7)
+        || (!wireless
+            && (config.lighting_mode == "unknown"
+                || config.bytes[9] > 1
+                || (config.effect_id == 21 && config.bytes[9] != 1)
+                || config.brightness.is_none()
+                || config.bytes[0x5e] > 9
+                || !config.speed_raw.is_some_and(|s| s <= 4)
+                || !config.color_index_raw.is_some_and(|c| c <= 7)))
     {
         return Err(Error::new(
             "unsupported_configuration",
             "Cannot prepare static lighting from unknown mode/parameters or unavailable brightness; no settings were changed",
         ));
     }
+    if wireless && !has_self_defined_mode(config) {
+        return Err(Error::new(
+            "unsupported_lighting_mode",
+            "Wireless stored RGB requires Self-defined mode (flag 1, effect 21); select it first with lighting effect self-defined",
+        ));
+    }
+    Ok(())
+}
+
+pub fn prepare_stored_rgb(
+    config: &Configuration,
+    matrix_reply: &[u8],
+    request: &LightingRequest,
+    wireless: bool,
+) -> Result<LightingPlan, Error> {
+    validate_stored_rgb_config(config, wireless)?;
     let before = parse_matrix(matrix_reply)?;
     let mut matrix = *before;
-    for (channel, value) in color.0.into_iter().enumerate() {
-        matrix[channel * 126..(channel + 1) * 126].fill(value);
+    let restore = matches!(request, LightingRequest::RestoreRgb(_));
+    if let LightingRequest::RestoreRgb(rgb) = request {
+        matrix[..LIVE_RGB_LEN].copy_from_slice(rgb.as_slice());
+    } else if let LightingRequest::EditRgb(edits) = request {
+        let planes = matrix[..LIVE_RGB_LEN]
+            .as_chunks_mut::<{ LIVE_RGB_LEN / 3 }>()
+            .0;
+        for edit in edits {
+            for (plane, value) in planes.iter_mut().zip(edit.rgb) {
+                plane[usize::from(edit.slot)] = value;
+            }
+        }
+    } else {
+        let rgb = request.rgb().expect("stored RGB request");
+        let (planes, _) = matrix[..LIVE_RGB_LEN].as_chunks_mut::<{ LIVE_RGB_LEN / 3 }>();
+        for (plane, value) in planes.iter_mut().zip(rgb) {
+            if let Some(key) = request.key() {
+                *plane.get_mut(usize::from(key)).ok_or_else(|| {
+                    Error::new("invalid_key", "Expected an LED slot from 0 to 125")
+                })? = value;
+            } else {
+                plane.fill(value);
+            }
+        }
     }
     // Studio accepts caller-selected brightness; mode selection does not
     // require copying the active effect's level into the self-defined slot.
     let brightness = config.bytes[0x5e];
     let mut modified = config.bytes;
-    modified[9] = 1;
-    modified[10] = 21;
+    if !wireless && !restore {
+        modified[9..11].copy_from_slice(&PER_KEY_MODE);
+    }
     // Preserve self-defined brightness and parameters (speed/color controls
     // are inapplicable to effect 21), along with all other effect settings.
-    Ok(build_plan(
+    let mut plan = build_plan(
         config,
         before,
         modified,
         matrix,
-        LightingRequest::Static(color),
-        Some(brightness),
+        request,
+        (!wireless && !restore).then_some(brightness),
         None,
-    ))
+    );
+    if request.key().is_some() && !plan.matrix_diff.is_empty() {
+        plan.overwrite_warning = Some("Overwrites the stored RGB for this LED slot in group 0");
+    }
+    if let LightingRequest::EditRgb(edits) = request {
+        plan.edits = Some(edits.clone());
+        plan.overwrite_warning = (!plan.matrix_diff.is_empty())
+            .then_some("Overwrites the stored RGB for the listed LED slots in group 0");
+    }
+    Ok(plan)
 }
 
 pub fn prepare_effect(
     config: &Configuration,
     matrix_reply: &[u8],
     effect: Effect,
+) -> Result<LightingPlan, Error> {
+    prepare_effect_for_transport(config, matrix_reply, effect, false)
+}
+
+pub fn prepare_effect_for_transport(
+    config: &Configuration,
+    matrix_reply: &[u8],
+    effect: Effect,
+    wireless: bool,
 ) -> Result<LightingPlan, Error> {
     let effect = Effect::from_id(effect.id)?;
     let previous = config.active_effect.ok_or_else(|| Error::new("unsupported_configuration", "Current configuration uses an unknown effect/layout; refusing to replace it with defaults"))?;
@@ -801,7 +998,10 @@ pub fn prepare_effect(
     let matrix = parse_matrix(matrix_reply)?;
     let mut modified = config.bytes;
     // Compare the active mode, not the retained native selection.
-    if previous.id != effect.id {
+    let wireless_self_defined = wireless && effect.id == 21;
+    if wireless_self_defined {
+        modified[9..11].copy_from_slice(&PER_KEY_MODE);
+    } else if previous.id != effect.id {
         modified[9] = u8::from(effect.id == 21);
         modified[10] = effect.id;
     }
@@ -809,7 +1009,7 @@ pub fn prepare_effect(
     let mut reply = config_request();
     reply[8..8 + CONFIG_LEN].copy_from_slice(&modified);
     let selected = parse_config(&reply)?;
-    if (effect.id != 0 && selected.brightness.is_none())
+    if (effect.id != 0 && !wireless_self_defined && selected.brightness.is_none())
         || (effect.supports_speed() && selected.speed.is_none())
         || (effect.supports_palette() && selected.color_index.is_none())
     {
@@ -823,8 +1023,12 @@ pub fn prepare_effect(
         matrix,
         modified,
         *matrix,
-        LightingRequest::Effect(effect),
-        selected.brightness,
+        &LightingRequest::Effect(effect),
+        if wireless_self_defined {
+            None
+        } else {
+            selected.brightness
+        },
         Some(previous),
     ))
 }
@@ -868,7 +1072,7 @@ pub fn prepare_brightness(
         matrix,
         modified,
         *matrix,
-        LightingRequest::Brightness(level),
+        &LightingRequest::Brightness(level),
         Some(level.level()),
         None,
     ))
@@ -913,7 +1117,7 @@ pub fn prepare_speed(
         matrix,
         modified,
         *matrix,
-        LightingRequest::Speed(level),
+        &LightingRequest::Speed(level),
         config.brightness,
         None,
     ))
@@ -958,7 +1162,7 @@ pub fn prepare_palette(
         matrix,
         modified,
         *matrix,
-        LightingRequest::Palette(palette),
+        &LightingRequest::Palette(palette),
         config.brightness,
         None,
     ))
@@ -987,7 +1191,32 @@ pub fn prepare_indicator(
         matrix,
         modified,
         *matrix,
-        LightingRequest::Indicator(mode),
+        &LightingRequest::Indicator(mode),
+        None,
+        None,
+    ))
+}
+
+pub fn prepare_sleep_timeout(
+    config: &Configuration,
+    matrix_reply: &[u8],
+    timeout: SleepTimeout,
+) -> Result<LightingPlan, Error> {
+    let matrix = parse_matrix(matrix_reply)?;
+    if config.sleep_timeout_seconds.is_none() {
+        return Err(Error::new(
+            "unsupported_sleep_timeout",
+            "The current receiver sleep timeout encoding is unknown; no write was planned",
+        ));
+    }
+    let mut modified = config.bytes;
+    modified[SLEEP_TIMEOUT_OFFSET] = timeout.0;
+    Ok(build_plan(
+        config,
+        matrix,
+        modified,
+        *matrix,
+        &LightingRequest::SleepTimeout(timeout),
         None,
         None,
     ))
@@ -998,7 +1227,7 @@ fn build_plan(
     before: &[u8; STATIC_RGB_LEN],
     modified: [u8; CONFIG_LEN],
     matrix: [u8; STATIC_RGB_LEN],
-    request: LightingRequest,
+    request: &LightingRequest,
     brightness: Option<u8>,
     previous_effect: Option<Effect>,
 ) -> LightingPlan {
@@ -1010,8 +1239,10 @@ fn build_plan(
     }
     // Studio always reselects the effect after storing new colors. Keep that
     // proven refresh until a matrix-only update is independently verified.
-    let configuration_refresh = !matrix_diff.is_empty() && configuration_diff.is_empty();
-    if !configuration_diff.is_empty() || !matrix_diff.is_empty() {
+    let restore = matches!(request, LightingRequest::RestoreRgb(_));
+    let configuration_refresh =
+        !restore && !matrix_diff.is_empty() && configuration_diff.is_empty();
+    if !configuration_diff.is_empty() || configuration_refresh {
         steps.push(planned_packet(4, &modified));
     }
     LightingPlan {
@@ -1020,6 +1251,10 @@ fn build_plan(
         requested_indicator: request.indicator(),
         power: None,
         rgb: request.rgb(),
+        key: request.key(),
+        edits: None,
+        requested_sleep_timeout_seconds: request.sleep_timeout().map(SleepTimeout::seconds),
+        previous_sleep_timeout_seconds: request.sleep_timeout().and(config.sleep_timeout_seconds),
         requested_effect: request.effect(),
         previous_effect,
         active_effect: request.brightness().or(request.speed()).or(request.palette().map(|p| p.index)).and(config.active_effect),
@@ -1029,8 +1264,8 @@ fn build_plan(
         requested_speed: request.speed(),
         previous_palette: request.palette().and(config.color_index_raw).map(|index| Palette { index, name: PALETTE_NAMES.get(usize::from(index)).copied().unwrap_or("unknown") }),
         requested_palette: request.palette(),
-        parameter_offset: if request.indicator().is_some() { Some(INDICATOR_OFFSET) } else if request.speed().is_some() || request.palette().is_some() { config.parameter_offset.map(|o| o + 1) } else { request.brightness().and(config.parameter_offset) },
-        rendering: if request.indicator().is_some() { "charging_indicator" } else if request.effect().is_some() || request.brightness().is_some() || request.speed().is_some() || request.palette().is_some() { "onboard_effect" } else { "onboard_self_defined" },
+        parameter_offset: if request.sleep_timeout().is_some() { Some(SLEEP_TIMEOUT_OFFSET) } else if request.indicator().is_some() { Some(INDICATOR_OFFSET) } else if request.speed().is_some() || request.palette().is_some() { config.parameter_offset.map(|o| o + 1) } else { request.brightness().and(config.parameter_offset) },
+        rendering: if restore { "rgb_restore" } else if request.sleep_timeout().is_some() { "sleep_timeout" } else if request.indicator().is_some() { "charging_indicator" } else if request.effect().is_some() || request.brightness().is_some() || request.speed().is_some() || request.palette().is_some() { "onboard_effect" } else { "onboard_self_defined" },
         brightness,
         persistent: true,
         approval_required: true,
@@ -1154,6 +1389,47 @@ pub fn inspect_descriptor(bytes: &[u8]) -> Option<Interface> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_decodes_only_observed_win_lock_and_knob_values() {
+        let mut bytes = [0; CONFIG_LEN];
+        bytes[126..].copy_from_slice(&[0x5a, 0xa5]);
+        for (lock, knob, expected_lock, expected_knob) in [
+            (0, 1, Some(false), Some("lighting")),
+            (1, 0, Some(true), Some("media")),
+            (0x81, 2, None, None),
+        ] {
+            bytes[15] = lock;
+            bytes[26] = knob;
+            for config in [
+                parse_config_payload(&bytes),
+                crate::wireless::parse_config(&bytes),
+            ] {
+                let config = config.unwrap();
+                assert_eq!(
+                    (config.win_lock, config.knob_mode),
+                    (expected_lock, expected_knob)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wired_keymap_expects_an_echoed_layer_and_excludes_the_page_trailer() {
+        let base = keymap_request(Layer::Base);
+        let mut function = keymap_request(Layer::Fn);
+        assert_eq!(base[..8], [6, 0x83, 0, 0, 1, 0, 0, 2]);
+        assert_eq!(function[2], 1);
+        assert!(validate_outgoing(&base).is_ok() && validate_outgoing(&function).is_ok());
+        function[511] = 0xa1;
+        function[512..].fill(0x5a);
+        let data = parse_keymap(&function, Layer::Fn).unwrap();
+        assert_eq!(data.len(), KEYMAP_LEN);
+        assert_eq!(data[KEYMAP_LEN - 1], 0xa1);
+        assert!(parse_keymap(&function, Layer::Base).is_err());
+        assert!(parse_keymap(&function[..511], Layer::Fn).is_err());
+        assert!(validate_outgoing(&function).is_err());
+    }
 
     #[test]
     fn indicator_decoding_and_plans_preserve_lighting_and_matrix() {
@@ -1814,6 +2090,24 @@ mod tests {
             }
         }
         assert_eq!(plan.brightness, Some(9));
+    }
+
+    #[test]
+    fn wired_static_key_preserves_other_slots_and_trailer() {
+        let config = parse_config(&config_fixture(0, 1)).unwrap();
+        let mut matrix = matrix_request();
+        matrix[8..8 + STATIC_RGB_LEN].fill(0x55);
+        let request = LightingRequest::StaticKey(125, Color([1, 2, 3]));
+        let plan = request.prepare(&config, &matrix).unwrap();
+        let mut expected = [0x55; STATIC_RGB_LEN];
+        for (offset, value) in [(125, 1), (251, 2), (377, 3)] {
+            expected[offset] = value;
+        }
+        assert_eq!(plan.key, Some(125));
+        assert_eq!(plan.matrix, expected);
+        assert_eq!(plan.matrix_diff.len(), 3);
+        assert_eq!(&plan.configuration[9..11], &PER_KEY_MODE);
+        assert_eq!(plan.steps[0].payload_length, STATIC_RGB_LEN);
     }
 
     #[test]

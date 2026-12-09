@@ -32,6 +32,8 @@ fn frame(command: u8, total: u8, index: u8, flags: u8, data: &[u8]) -> Packet {
 pub enum Read {
     Configuration,
     Matrix,
+    Battery,
+    Keymap(protocol::Layer),
 }
 
 impl Read {
@@ -39,6 +41,8 @@ impl Read {
         match self {
             Self::Configuration => 0x44,
             Self::Matrix => 0x42,
+            Self::Battery => 0x4a,
+            Self::Keymap(_) => 0x41,
         }
     }
     fn length(self) -> usize {
@@ -46,6 +50,14 @@ impl Read {
             Self::Configuration => protocol::CONFIG_LEN,
             // This receiver returns the 126 RGB entries, without a trailer.
             Self::Matrix => protocol::LIVE_RGB_LEN,
+            Self::Battery => 2,
+            Self::Keymap(_) => protocol::KEYMAP_LEN,
+        }
+    }
+    fn flags(self) -> u8 {
+        match self {
+            Self::Keymap(layer) => (layer as u8) << 4,
+            _ => 0,
         }
     }
 }
@@ -113,7 +125,8 @@ fn read_once(io: &mut impl Io, kind: Read) -> Result<Vec<u8>, Error> {
     let command = kind.command();
     let length = kind.length();
     let total = length.div_ceil(CHUNK);
-    io.send(&frame(command, 1, 0, 0, &[]))?;
+    let flags = kind.flags();
+    io.send(&frame(command, 1, 0, flags, &[]))?;
     let deadline = Instant::now() + TIMEOUT;
     let mut data = vec![0; length];
     let mut seen = vec![false; total];
@@ -145,12 +158,22 @@ fn read_once(io: &mut impl Io, kind: Read) -> Result<Vec<u8>, Error> {
             ));
         }
         let start = index * CHUNK;
-        let count = CHUNK.min(length - start);
-        if packet[4] != count as u8 {
+        let expected = CHUNK.min(length - start);
+        if packet[4] & 0xf0 != flags {
+            return Err(Error::new(
+                "wireless_chunk",
+                "Receiver response has an unexpected subcommand",
+            ));
+        }
+        let count = usize::from(packet[4] & 0x0f);
+        if count != expected && !(matches!(kind, Read::Battery) && count == 1) {
             return Err(Error::new(
                 "wireless_chunk",
                 "Receiver response has an unexpected fragment length or subcommand",
             ));
+        }
+        if matches!(kind, Read::Battery) {
+            return Ok(packet[5..5 + count].to_vec());
         }
         if seen[index] && data[start..start + count] != packet[5..5 + count] {
             return Err(Error::new(
@@ -165,6 +188,26 @@ fn read_once(io: &mut impl Io, kind: Read) -> Result<Vec<u8>, Error> {
         protocol::parse_config_payload(&data)?;
     }
     Ok(data)
+}
+
+#[derive(serde::Serialize)]
+pub struct Battery {
+    pub estimated_percent: u8,
+    pub extra_byte: Option<u8>,
+}
+
+pub fn battery(io: &mut impl Io) -> Result<Battery, Error> {
+    let data = read(io, Read::Battery)?;
+    if data[0] > 100 {
+        return Err(Error::new(
+            "wireless_battery_unavailable",
+            "Receiver did not report a battery value in the 0–100 range",
+        ));
+    }
+    Ok(Battery {
+        estimated_percent: data[0],
+        extra_byte: data.get(1).copied(),
+    })
 }
 
 /// Adapt validated payloads to the existing planner/executor's internal read
@@ -191,6 +234,8 @@ pub fn parse_config(bytes: &[u8]) -> Result<protocol::Configuration, Error> {
     // The receiver's later parameter slots and indicator mapping have not
     // been established. Expose raw bytes, without borrowing wired semantics.
     config.charging_indicator.mode = None;
+    config.sleep_timeout_seconds =
+        protocol::SleepTimeout::decode(bytes[protocol::SLEEP_TIMEOUT_OFFSET]);
     if config.active_effect.is_some_and(|e| e.id == 21) {
         config.parameter_offset = None;
         config.brightness = None;
@@ -200,22 +245,18 @@ pub fn parse_config(bytes: &[u8]) -> Result<protocol::Configuration, Error> {
     Ok(config)
 }
 
-pub fn require_supported(request: protocol::LightingRequest) -> Result<(), Error> {
-    if request.power().is_some()
-        || request.indicator().is_some()
-        || request.rgb().is_some()
-        || request.effect().is_some_and(|e| e.id == 21)
-    {
+pub fn require_supported(request: &protocol::LightingRequest) -> Result<(), Error> {
+    if request.power().is_some() || request.indicator().is_some() {
         return Err(Error::new(
             "unsupported_wireless_operation",
-            "Wireless persistent control currently supports native effects (0-18), brightness, speed and palette. Stored per-key writes/selection and indicator layout are unverified; session On/Off cannot bind the keyboard behind a receiver. Use wired for these operations",
+            "Wireless does not support indicator control or session On/Off. Use wired for these operations",
         ));
     }
     Ok(())
 }
 
 pub fn prepare(
-    request: protocol::LightingRequest,
+    request: &protocol::LightingRequest,
     config: &protocol::Configuration,
     matrix: &[u8],
 ) -> Result<protocol::LightingPlan, Error> {
@@ -226,25 +267,37 @@ pub fn prepare(
             "Wireless Self-defined parameter offsets are unverified; no write was planned",
         ));
     }
-    let mut plan = request.prepare(config, matrix)?;
+    let mut plan = if let Some(timeout) = request.sleep_timeout() {
+        protocol::prepare_sleep_timeout(config, matrix, timeout)?
+    } else if request.is_stored_rgb() {
+        protocol::prepare_stored_rgb(config, matrix, request, true)?
+    } else if let Some(effect) = request.effect() {
+        protocol::prepare_effect_for_transport(config, matrix, effect, true)?
+    } else {
+        request.prepare(config, matrix)?
+    };
     plan.transport = Some(crate::device::Transport::Wireless);
+    if plan.rgb.is_some() || plan.edits.is_some() {
+        plan.rendering = "stored_rgb";
+    }
+    plan.configuration_refresh = false;
     // The six internal padding bytes exist only to reuse the wired planner.
     // They are not observed receiver data and are never transmitted.
     plan.review_state
         .matrix_hex
         .truncate(protocol::LIVE_RGB_LEN * 2);
-    plan.steps = if plan.no_op {
-        Vec::new()
-    } else {
-        packets(0x04, &plan.configuration)
-            .iter()
-            .map(|p| protocol::PlannedPacket {
-                command: 4,
-                payload_length: usize::from(p[4]),
-                packet_hex: hex(p),
-            })
-            .collect()
-    };
+    plan.steps = [
+        protocol::WriteStep::Matrix,
+        protocol::WriteStep::Configuration,
+    ]
+    .into_iter()
+    .flat_map(|step| write_packets(&plan, step))
+    .map(|p| protocol::PlannedPacket {
+        command: p[1],
+        payload_length: usize::from(p[4]),
+        packet_hex: hex(&p),
+    })
+    .collect();
     Ok(plan)
 }
 
@@ -260,21 +313,31 @@ fn packets(command: u8, data: &[u8]) -> Vec<Packet> {
         .collect()
 }
 
+fn write_packets(plan: &protocol::LightingPlan, step: protocol::WriteStep) -> Vec<Packet> {
+    match step {
+        protocol::WriteStep::Matrix if !plan.matrix_diff.is_empty() => {
+            packets(0x02, &plan.matrix[..protocol::LIVE_RGB_LEN])
+        }
+        protocol::WriteStep::Configuration if !plan.configuration_diff.is_empty() => {
+            packets(0x04, &plan.configuration)
+        }
+        _ => Vec::new(),
+    }
+}
+
 pub fn write_step(
     io: &mut impl Io,
     plan: &protocol::LightingPlan,
     step: protocol::WriteStep,
 ) -> Result<(), Error> {
-    if plan.transport != Some(crate::device::Transport::Wireless)
-        || step != protocol::WriteStep::Configuration
-        || !plan.matrix_diff.is_empty()
-    {
+    let packets = write_packets(plan, step);
+    if plan.transport != Some(crate::device::Transport::Wireless) || packets.is_empty() {
         return Err(Error::new(
             "unsupported_report",
-            "Only reviewed wireless configuration changes may be sent",
+            "No wireless write is planned for this step",
         ));
     }
-    for packet in packets(0x04, &plan.configuration) {
+    for packet in packets {
         io.send(&packet)?;
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -285,7 +348,7 @@ pub fn write_step(
             if ack[1] & 0x80 != 0 || ack[2] & 0x80 != 0 {
                 return Err(Error::new(
                     "wireless_rejected",
-                    "Receiver rejected a configuration fragment; transfer state is uncertain. No retry or rollback was attempted",
+                    "Receiver rejected a write fragment; transfer state is uncertain. No retry or rollback was attempted",
                 ));
             }
             if ack[2] != packet[2] || ack[3] != packet[3] || ack[4] != packet[4] {
@@ -300,26 +363,15 @@ pub fn write_step(
     Ok(())
 }
 
-/// Capture-backed 0x88 format: RGB, count, indices. One complete uniform frame;
-/// no keepalive or animation loop. No firmware/configuration writes are needed.
-pub fn preview_packets(color: protocol::Color) -> Vec<Packet> {
-    let mut data = Vec::with_capacity(130);
-    data.extend_from_slice(&color.0);
-    data.push(126);
-    data.extend(0..126);
-    let total = data.len().div_ceil(CHUNK) as u8;
-    data.chunks(CHUNK)
-        .enumerate()
-        .map(|(index, data)| frame(0x88, total, index as u8, 0x10, data))
-        .collect()
+/// The receiver's real-time subcommand 2 sets the entire board from one RGB triplet.
+pub fn preview_packet(color: protocol::Color) -> Packet {
+    frame(0x88, 1, 0, 0x20, &color.0)
 }
 
 pub fn preview(io: &mut impl Io, color: protocol::Color) -> Result<protocol::Configuration, Error> {
     let config = parse_config(&read(io, Read::Configuration)?)?;
     protocol::require_preview_mode(&config)?;
-    for packet in preview_packets(color) {
-        io.send(&packet).map_err(|_| Error::new("lighting_transfer_uncertain", "Wireless color transfer failed or was incomplete; its visible effect is unknown. No retry was attempted"))?;
-    }
+    io.send(&preview_packet(color)).map_err(|_| Error::new("lighting_transfer_uncertain", "Wireless color transfer failed or was incomplete; its visible effect is unknown. No retry was attempted"))?;
     Ok(config)
 }
 
@@ -378,11 +430,52 @@ mod tests {
         let config = parse_config(&config()).unwrap();
         let matrix = protocol::matrix_request();
         prepare(
-            protocol::LightingRequest::Brightness(protocol::Brightness::parse("4").unwrap()),
+            &protocol::LightingRequest::Brightness(protocol::Brightness::parse("4").unwrap()),
             &config,
             &matrix,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn sleep_timeout_plans_only_change_the_verified_receiver_byte() {
+        let mut raw = config();
+        let offset = protocol::SLEEP_TIMEOUT_OFFSET;
+        raw[offset] = 2;
+        let matrix = protocol::matrix_request();
+        for (value, encoded, seconds) in [("60", 2, 60), ("120", 4, 120), ("never", 0, 0)] {
+            let request = protocol::LightingRequest::SleepTimeout(
+                protocol::SleepTimeout::parse(value).unwrap(),
+            );
+            let current = parse_config(&raw).unwrap();
+            assert_eq!(current.sleep_timeout_seconds, Some(60));
+            let plan = prepare(&request, &current, &matrix).unwrap();
+            let mut expected = raw.clone();
+            expected[offset] = encoded;
+            assert_eq!(plan.configuration.as_slice(), expected);
+            assert_eq!(
+                parse_config(&expected).unwrap().sleep_timeout_seconds,
+                Some(seconds)
+            );
+            assert_eq!(plan.requested_sleep_timeout_seconds, Some(seconds));
+            assert!(plan.matrix_diff.is_empty());
+            assert_eq!(plan.no_op, encoded == 2);
+            assert_eq!(plan.steps.len(), if encoded == 2 { 0 } else { 10 });
+            assert!(plan.steps.iter().all(|packet| packet.command == 4));
+            assert_eq!(
+                request.prepare(&current, &matrix).unwrap_err().code,
+                "unsupported_transport"
+            );
+        }
+        raw[offset] = 3;
+        let current = parse_config(&raw).unwrap();
+        let request =
+            protocol::LightingRequest::SleepTimeout(protocol::SleepTimeout::parse("60").unwrap());
+        assert_eq!(current.sleep_timeout_seconds, None);
+        assert_eq!(
+            prepare(&request, &current, &matrix).unwrap_err().code,
+            "unsupported_sleep_timeout"
+        );
     }
 
     #[test]
@@ -529,18 +622,42 @@ mod tests {
     }
 
     #[test]
-    fn volatile_color_is_a_complete_capture_format_frame_without_config_writes_or_retries() {
-        let color = protocol::Color([0, 255, 255]);
-        let packets = preview_packets(color);
-        let mut payload = Vec::new();
-        for (index, p) in packets.iter().enumerate() {
-            assert_eq!(p[0..4], [0x13, 0x88, 10, index as u8]);
-            assert_eq!(p[4] >> 4, 1);
-            assert_eq!(p[19], checksum(p));
-            payload.extend_from_slice(&p[5..5 + usize::from(p[4] & 15)]);
+    fn battery_accepts_one_or_two_bytes_without_writing_settings() {
+        for (payload, percent, extra) in [(&[0][..], 0, None), (&[100, 1][..], 100, Some(1))] {
+            let mut io = Fake {
+                replies: responses(0x4a, payload),
+                ..Fake::default()
+            };
+            let status = battery(&mut io).unwrap();
+            assert_eq!(
+                (status.estimated_percent, status.extra_byte),
+                (percent, extra)
+            );
+            assert_eq!(&io.sent[0][..5], &[0x13, 0x4a, 1, 0, 0]);
+            assert_eq!(io.sent[0][19], 0x5e);
+            assert_eq!(io.sent.len(), 1);
         }
-        assert_eq!(&payload[..4], &[0, 255, 255, 126]);
-        assert_eq!(payload[4..], (0..126).collect::<Vec<u8>>());
+        for (payload, code) in [
+            (&[][..], "wireless_chunk"),
+            (&[50, 1, 2][..], "wireless_chunk"),
+            (&[101][..], "wireless_battery_unavailable"),
+        ] {
+            let mut io = Fake {
+                replies: [frame(0x4a, 1, 0, 0, payload).to_vec()].into(),
+                ..Fake::default()
+            };
+            assert_eq!(battery(&mut io).err().unwrap().code, code);
+            assert_eq!(io.sent.len(), 1);
+        }
+    }
+
+    #[test]
+    fn volatile_color_sends_one_uniform_frame_without_config_writes_or_retries() {
+        let color = protocol::Color([0, 255, 255]);
+        let packet = preview_packet(color);
+        assert_eq!(packet[..8], [0x13, 0x88, 1, 0, 0x23, 0, 255, 255]);
+        assert_eq!(packet[8..19], [0; 11]);
+        assert_eq!(packet[19], 0xbd);
         let mut c = config();
         c[9] = 1;
         c[10] = 21;
@@ -549,18 +666,17 @@ mod tests {
             ..Fake::default()
         };
         preview(&mut io, color).unwrap();
-        assert_eq!(io.sent.len(), 11);
-        assert_eq!(&io.sent[1..], packets);
+        assert_eq!(io.sent, [frame(0x44, 1, 0, 0, &[]), packet]);
         let mut io = Fake {
             replies: responses(0x44, &c),
-            send_failure: Some(3),
+            send_failure: Some(2),
             ..Fake::default()
         };
         assert_eq!(
             preview(&mut io, color).unwrap_err().code,
             "lighting_transfer_uncertain"
         );
-        assert_eq!(io.sent.len(), 3);
+        assert_eq!(io.sent.len(), 2);
         let mut io = fake();
         assert_eq!(
             preview(&mut io, color).unwrap_err().code,
@@ -574,7 +690,7 @@ mod tests {
         let request =
             protocol::LightingRequest::Brightness(protocol::Brightness::parse("5").unwrap());
         let plan = prepare(
-            request,
+            &request,
             &parse_config(&config()).unwrap(),
             &protocol::matrix_request(),
         )
@@ -590,8 +706,8 @@ mod tests {
         io.replies.extend(responses(0x42, &[0; 378]));
         io.replies.extend(responses(0x44, &config()));
         let result = crate::static_write::execute(
-            request,
-            &review,
+            &request,
+            Some(&review),
             |kind| read_report(&mut io, kind),
             |_, _| panic!("no-op must not write"),
             |_| panic!("no-op must not snapshot"),
@@ -652,13 +768,143 @@ mod tests {
     }
 
     #[test]
-    fn reviewed_wireless_execution_reuses_snapshots_exact_readbacks_and_stale_state_guards() {
+    fn wireless_self_defined_changes_only_the_selectors() {
+        let mut original = config();
+        original[94] = 0xff; // The wired brightness offset is not valid here.
+        let request = protocol::LightingRequest::Effect(protocol::Effect::from_id(21).unwrap());
+        let matrix = protocol::matrix_request();
+        let plan = prepare(&request, &parse_config(&original).unwrap(), &matrix).unwrap();
+        original[9..11].copy_from_slice(&protocol::PER_KEY_MODE);
+        assert_eq!(plan.configuration.as_slice(), original);
+        assert_eq!(plan.brightness, None);
+        assert!(plan.matrix_diff.is_empty());
+        assert_eq!(plan.steps.len(), 10);
+        assert!(plan.steps.iter().all(|p| p.command == 0x04));
+        assert!(
+            prepare(&request, &parse_config(&original).unwrap(), &matrix)
+                .unwrap()
+                .no_op
+        );
+    }
+
+    #[test]
+    fn wireless_fn_keymap_checks_the_layer_on_each_fragment() {
+        let payload = [0xa8; protocol::KEYMAP_LEN];
+        let replies = payload
+            .chunks(CHUNK)
+            .enumerate()
+            .map(|(index, data)| frame(0x41, 36, index as u8, 0x10, data).to_vec())
+            .collect();
+        let mut io = Fake {
+            replies,
+            ..Fake::default()
+        };
+        assert_eq!(
+            read(&mut io, Read::Keymap(protocol::Layer::Fn)).unwrap(),
+            payload
+        );
+        assert_eq!(io.sent, [frame(0x41, 1, 0, 0x10, &[])]);
+        let mut io = Fake {
+            replies: responses(0x41, &payload),
+            ..Fake::default()
+        };
+        assert_eq!(
+            read(&mut io, Read::Keymap(protocol::Layer::Fn))
+                .unwrap_err()
+                .code,
+            "wireless_chunk"
+        );
+    }
+
+    #[test]
+    fn wireless_static_key_writes_only_the_reviewed_matrix_and_checks_readback() {
+        let native = config();
+        let mut original = native.clone();
+        original[9..11].copy_from_slice(&protocol::PER_KEY_MODE);
+        let matrix = protocol::matrix_request();
+        let request = protocol::LightingRequest::StaticKey(12, protocol::Color([1, 2, 3]));
+        assert_eq!(
+            prepare(&request, &parse_config(&native).unwrap(), &matrix)
+                .unwrap_err()
+                .code,
+            "unsupported_lighting_mode"
+        );
+        let plan = prepare(&request, &parse_config(&original).unwrap(), &matrix).unwrap();
+        let mut expected = [0; 378];
+        for (offset, value) in [(12, 1), (138, 2), (264, 3)] {
+            expected[offset] = value;
+        }
+        let review = serde_json::json!({
+            "schema_version": 1, "command": "lighting_static", "ok": true,
+            "error": null, "static_plan": plan,
+        });
+
+        for (before, can_write) in [(&native, false), (&original, true)] {
+            let mut replies = responses(0x44, before);
+            replies.extend(responses(0x42, &[0; 378]));
+            if can_write {
+                replies.extend(responses(0x02, &expected));
+                replies.extend(responses(0x42, &expected));
+                replies.extend(responses(0x44, before));
+            }
+            let io = RefCell::new(Fake {
+                replies,
+                ..Fake::default()
+            });
+            let saved = std::cell::Cell::new(false);
+            let result = crate::static_write::execute(
+                &request,
+                Some(&review),
+                |kind| read_report(&mut *io.borrow_mut(), kind),
+                |plan, step| {
+                    assert!(saved.get());
+                    write_step(&mut *io.borrow_mut(), plan, step)
+                },
+                |_| {
+                    saved.set(true);
+                    Ok("/synthetic/snapshot.json".into())
+                },
+                || Ok(()),
+                crate::static_write::Target::Wireless,
+            );
+            let io = io.into_inner();
+            if !can_write {
+                assert_eq!(result.error.unwrap().code, "unsupported_lighting_mode");
+                assert!(!saved.get());
+                assert_eq!(
+                    io.sent.iter().map(|p| p[1]).collect::<Vec<_>>(),
+                    [0x44, 0x42]
+                );
+                continue;
+            }
+            assert!(result.error.is_none());
+            assert_eq!(result.matrix_write, "accepted");
+            assert_eq!(result.matrix_readback, "verified");
+            assert_eq!(result.configuration_write, "skipped_unchanged");
+            assert_eq!(result.configuration_readback, "verified");
+            assert_eq!(io.sent.len(), 31);
+            assert_eq!(plan.steps.len(), 27);
+            assert_eq!(io.sent[2..29], packets(0x02, &expected));
+            assert!(io.sent.iter().all(|p| matches!(p[1], 0x02 | 0x42 | 0x44)));
+        }
+    }
+
+    #[test]
+    fn wireless_execution_reuses_snapshots_exact_readbacks_and_stale_state_checks() {
         let plan = plan();
         let request =
             protocol::LightingRequest::Brightness(protocol::Brightness::parse("4").unwrap());
-        for failure in ["", "stale", "wired_review", "snapshot", "ack", "readback"] {
+        for case in [
+            "",
+            "no_review",
+            "stale",
+            "wired_review",
+            "snapshot",
+            "ack",
+            "readback",
+        ] {
             let mut original = config();
-            if failure == "stale" {
+            if case == "stale" {
                 original[14] ^= 1;
             }
             let mut io = Fake {
@@ -668,18 +914,18 @@ mod tests {
             io.replies.extend(responses(0x42, &[0; 378]));
             let frames = packets(4, &plan.configuration);
             io.replies.extend(frames.iter().map(|p| p.to_vec()));
-            if failure == "ack" {
+            if case == "ack" {
                 io.send_failure = Some(4);
             }
             io.replies.extend(responses(0x42, &[0; 378]));
             let mut after = plan.configuration;
-            if failure == "readback" {
+            if case == "readback" {
                 after[14] ^= 1;
             }
             io.replies.extend(responses(0x44, &after));
             let io = RefCell::new(io);
             let mut review = serde_json::json!({"schema_version":1,"ok":true,"error":null,"command":"lighting_brightness","brightness_plan":plan});
-            if failure == "wired_review" {
+            if case == "wired_review" {
                 review["brightness_plan"]
                     .as_object_mut()
                     .unwrap()
@@ -687,15 +933,15 @@ mod tests {
             }
             let saved = std::cell::Cell::new(false);
             let result = crate::static_write::execute(
-                request,
-                &review,
+                &request,
+                (case != "no_review").then_some(&review),
                 |kind| read_report(&mut *io.borrow_mut(), kind),
                 |plan, step| {
                     assert!(saved.get());
                     write_step(&mut *io.borrow_mut(), plan, step)
                 },
                 |_| {
-                    if failure == "snapshot" {
+                    if case == "snapshot" {
                         return Err(Error::new("snapshot_failed", "Synthetic snapshot failure"));
                     }
                     saved.set(true);
@@ -704,13 +950,17 @@ mod tests {
                 || Ok(()),
                 crate::static_write::Target::Wireless,
             );
-            assert_eq!(result.error.is_none(), failure.is_empty(), "{failure}");
+            assert_eq!(
+                result.error.is_none(),
+                matches!(case, "" | "no_review"),
+                "{case}"
+            );
             assert!(result.model.is_none());
             assert!(!result.hardware_verified && !result.visual_verified);
             let writes = io.borrow().sent.iter().filter(|p| p[1] == 4).count();
-            if matches!(failure, "stale" | "wired_review" | "snapshot") {
+            if matches!(case, "stale" | "wired_review" | "snapshot") {
                 assert_eq!(writes, 0);
-            } else if failure == "ack" {
+            } else if case == "ack" {
                 assert_eq!(writes, 2);
                 assert_eq!(result.configuration_write, "uncertain");
             } else {

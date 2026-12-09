@@ -1,4 +1,4 @@
-//! Reviewed lighting operations. Configuration writes are never retried or rolled back.
+//! Persistent lighting operations. Configuration writes are never retried or rolled back.
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -15,6 +15,10 @@ use crate::protocol::{self, Effect, LightingPlan, LightingRequest, WriteStep};
 #[derive(Serialize)]
 pub struct ApplyResult {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_sleep_timeout_seconds: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_sleep_timeout_seconds: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_indicator: Option<protocol::IndicatorMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_indicator: Option<protocol::IndicatorMode>,
@@ -22,6 +26,8 @@ pub struct ApplyResult {
     pub power: Option<crate::power::Outcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_rgb: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_effect: Option<Effect>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -64,8 +70,12 @@ pub struct ApplyResult {
 }
 
 impl ApplyResult {
-    pub fn new(request: LightingRequest) -> Self {
+    pub fn new(request: &LightingRequest) -> Self {
         Self {
+            requested_sleep_timeout_seconds: request
+                .sleep_timeout()
+                .map(protocol::SleepTimeout::seconds),
+            previous_sleep_timeout_seconds: None,
             previous_indicator: None,
             requested_indicator: request.indicator(),
             power: request.power().map(|action| crate::power::Outcome {
@@ -74,6 +84,7 @@ impl ApplyResult {
                 restoration_status: "not_loaded",
             }),
             requested_rgb: request.rgb(),
+            key: request.key(),
             requested_effect: request.effect(),
             previous_effect: None,
             active_effect: None,
@@ -133,6 +144,7 @@ pub fn load_review(path: &Path) -> Result<Value, Error> {
     let review: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     let plan = review
         .get("indicator_plan")
+        .or_else(|| review.get("sleep_timeout_plan"))
         .or_else(|| review.get("power_plan"))
         .or_else(|| review.get("palette_plan"))
         .or_else(|| review.get("speed_plan"))
@@ -167,6 +179,7 @@ fn validate_review(plan: &LightingPlan, review: &Value) -> Result<(), Error> {
         || review.get("palette_result").is_some()
         || review.get("power_result").is_some()
         || review.get("indicator_result").is_some()
+        || review.get("sleep_timeout_result").is_some()
         || review[plan.plan_key()] != expected
     {
         return Err(Error::new(
@@ -185,8 +198,8 @@ pub enum Target<'a> {
 }
 
 pub fn execute(
-    request: LightingRequest,
-    review: &Value,
+    request: &LightingRequest,
+    review: Option<&Value>,
     mut read: impl FnMut(ReadReport) -> Result<Vec<u8>, Error>,
     mut send: impl FnMut(&LightingPlan, WriteStep) -> Result<(), Error>,
     save: impl FnOnce(&LightingPlan) -> Result<PathBuf, Error>,
@@ -199,6 +212,13 @@ pub fn execute(
     };
     let mut result = ApplyResult::new(request);
     let operation = (|| -> Result<(), Error> {
+        if review.is_none() && request.requires_review() {
+            result.failed_step = Some("review_validation");
+            return Err(Error::new(
+                "approval_required",
+                "This command requires a detailed dry-run review; no write was sent",
+            ));
+        }
         if wireless {
             crate::wireless::require_supported(request)?;
         } else {
@@ -238,6 +258,7 @@ pub fn execute(
             });
         }
         result.previous_indicator = plan.previous_indicator;
+        result.previous_sleep_timeout_seconds = plan.previous_sleep_timeout_seconds;
         result.previous_effect = plan.previous_effect;
         result.active_effect = plan.active_effect;
         result.previous_brightness = plan.previous_brightness;
@@ -245,8 +266,10 @@ pub fn execute(
         result.previous_palette = plan.previous_palette;
         result.parameter_offset = plan.parameter_offset;
         result.configuration_diff = plan.configuration_diff.clone();
-        result.failed_step = Some("review_validation");
-        validate_review(&plan, review)?;
+        if let Some(review) = review {
+            result.failed_step = Some("review_validation");
+            validate_review(&plan, review)?;
+        }
         result.no_op = plan.no_op;
         result.configuration_refresh = plan.configuration_refresh;
         if !plan.no_op {
@@ -269,7 +292,7 @@ pub fn execute(
             send(&plan, WriteStep::Matrix)?;
             result.matrix_write = "accepted";
         }
-        if plan.no_op {
+        if plan.configuration_diff.is_empty() && !plan.configuration_refresh {
             result.configuration_write = "skipped_unchanged";
         } else {
             result.failed_step = Some("configuration_access");
@@ -289,7 +312,7 @@ pub fn execute(
             result.matrix_readback = "mismatch";
             return Err(Error::new(
                 "matrix_readback_mismatch",
-                "Stored matrix differs from the intended 384 bytes; stop, inspect the snapshot and do not retry or restore automatically",
+                "Stored matrix differs from the intended payload; stop, inspect the snapshot and do not retry or restore automatically",
             ));
         }
         result.matrix_readback = "verified";
@@ -342,6 +365,8 @@ pub fn save_snapshot(plan: &LightingPlan) -> Result<PathBuf, Error> {
             power.action.snapshot_prefix()
         } else if plan.requested_indicator.is_some() {
             "indicator"
+        } else if plan.requested_sleep_timeout_seconds.is_some() {
+            "sleep"
         } else if plan.requested_palette.is_some() {
             "palette"
         } else if plan.requested_speed.is_some() {
@@ -430,6 +455,9 @@ fn save_snapshot_at(
     if let Some(rgb) = plan.rgb {
         snapshot["metadata"]["intended_operation"]["rgb"] = json!(rgb);
     }
+    if let Some(key) = plan.key {
+        snapshot["metadata"]["intended_operation"]["key"] = json!(key);
+    }
     if let Some(power) = &plan.power {
         snapshot["metadata"]["intended_operation"]["power"] = json!(power);
     }
@@ -465,6 +493,12 @@ fn save_snapshot_at(
         snapshot["metadata"]["intended_operation"]["requested_indicator"] = json!(mode);
         snapshot["metadata"]["intended_operation"]["parameter_offset"] =
             json!(plan.parameter_offset);
+    }
+    if let Some(seconds) = plan.requested_sleep_timeout_seconds {
+        snapshot["metadata"]["intended_operation"]["requested_sleep_timeout_seconds"] =
+            json!(seconds);
+        snapshot["metadata"]["intended_operation"]["previous_sleep_timeout_seconds"] =
+            json!(plan.previous_sleep_timeout_seconds);
     }
     serde_json::to_writer(&mut file, &snapshot).map_err(|_| snapshot_error())?;
     file.write_all(b"\n")
@@ -555,8 +589,8 @@ mod tests {
         .enumerate();
         let trace = RefCell::new(Vec::new());
         let result = execute(
-            LightingRequest::Power(action),
-            &review,
+            &LightingRequest::Power(action),
+            Some(&review),
             |kind| {
                 let (i, (expected, reply)) = replies.next().unwrap();
                 assert_eq!(kind, expected);
@@ -916,6 +950,40 @@ mod tests {
     }
 
     #[test]
+    fn session_power_starts_fresh_after_reconnect_and_restores_only_the_new_effect() {
+        use crate::power::{Action, Session};
+        for failure in ["", "write"] {
+            let (root, mut instance) = power_runtime();
+            let (_, mut config, matrix, _, _) = fixture();
+            let mut old = Session::load_at(instance.clone(), root.clone()).unwrap();
+            let (old_result, old_off, _) =
+                power_exchange(&mut old, &root, Action::Off, &config, &matrix, failure);
+            let old_snapshot = old_result.snapshot_path.unwrap();
+
+            instance.hid_id += 1;
+            let mut new = Session::load_at(instance, root.clone()).unwrap();
+            let dark = protocol::parse_config(&old_off).unwrap();
+            for action in [Action::Off, Action::On] {
+                assert_eq!(
+                    new.prepare(action, &dark, &matrix).unwrap_err().code,
+                    "restoration_instance_changed"
+                );
+            }
+            config[8 + 10] = 3;
+            config[8 + 62..8 + 64].copy_from_slice(&[5, 0x31]);
+            let (off, new_off, _) =
+                power_exchange(&mut new, &root, Action::Off, &config, &matrix, "");
+            assert!(off.error.is_none());
+            let (on, restored, _) =
+                power_exchange(&mut new, &root, Action::On, &new_off, &matrix, "");
+            assert!(on.error.is_none());
+            assert_eq!(restored, config);
+            assert!(old_snapshot.exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn session_power_crash_after_pending_sync_never_invents_verification() {
         use crate::power::{Action, Session};
         for action in [Action::Off, Action::On] {
@@ -989,13 +1057,62 @@ mod tests {
     }
 
     fn synthetic_case(case: &str, failure: &str, color: Color) -> (ApplyResult, Vec<String>) {
-        synthetic_request(case, failure, LightingRequest::Static(color))
+        synthetic_request(case, failure, &LightingRequest::Static(color))
+    }
+
+    #[test]
+    fn rgb_restore_writes_only_the_matrix_and_rejects_stale_padding() {
+        let request = LightingRequest::RestoreRgb(Box::new([231; protocol::LIVE_RGB_LEN]));
+        let (result, trace) = synthetic_request("restore", "", &request);
+        assert!(result.error.is_none());
+        assert!(result.snapshot_path.is_some());
+        assert_eq!(result.matrix_readback, "verified");
+        assert_eq!(result.configuration_readback, "verified");
+        assert_eq!(result.configuration_write, "skipped_unchanged");
+        assert!(trace.iter().any(|step| step == "write:Matrix"));
+        assert!(!trace.iter().any(|step| step == "write:Configuration"));
+
+        let (stale, trace) = synthetic_request("restore", "stale_padding", &request);
+        assert_eq!(stale.error.unwrap().code, "review_mismatch");
+        assert!(
+            !trace
+                .iter()
+                .any(|step| step == "snapshot" || step.starts_with("write:"))
+        );
+    }
+
+    #[test]
+    fn rgb_batch_changes_only_requested_slots_and_rejects_stale_review() {
+        let request = LightingRequest::EditRgb(
+            crate::rgb_layout::parse_edits(&["F1=#010203", "slot:125=#040506"]).unwrap(),
+        );
+        let (_, config, matrix, _, _) = fixture();
+        let plan = request
+            .prepare(&protocol::parse_config(&config).unwrap(), &matrix)
+            .unwrap();
+        assert_eq!(plan.command(), "lighting_keys");
+        let changes: Vec<_> = plan
+            .matrix_diff
+            .iter()
+            .map(|change| (change.offset, change.new))
+            .collect();
+        assert_eq!(
+            changes,
+            [(12, 1), (125, 4), (138, 2), (251, 5), (264, 3), (377, 6)]
+        );
+        assert_eq!(plan.matrix[protocol::LIVE_RGB_LEN..], [0x55; 6]);
+        let (result, trace) = synthetic_request("batch", "", &request);
+        assert!(result.error.is_none());
+        assert_eq!(trace.iter().filter(|s| s.as_str() == "snapshot").count(), 1);
+        let (stale, trace) = synthetic_request("batch", "stale_matrix", &request);
+        assert_eq!(stale.error.unwrap().code, "review_mismatch");
+        assert!(!trace.iter().any(|step| step.starts_with("write:")));
     }
 
     fn synthetic_request(
         case: &str,
         failure: &str,
-        request: LightingRequest,
+        request: &LightingRequest,
     ) -> (ApplyResult, Vec<String>) {
         let (mut model, mut config, mut matrix, _, _) = fixture();
         if let Some(mode) = request.indicator() {
@@ -1104,7 +1221,7 @@ mod tests {
         let mut access_checks = 0;
         let result = execute(
             request,
-            &review,
+            (failure != "no_review").then_some(&review),
             |kind| {
                 trace.borrow_mut().push(format!("read:{kind:?}"));
                 let (index, (expected, reply)) = replies.next().unwrap();
@@ -1163,6 +1280,30 @@ mod tests {
     }
 
     #[test]
+    fn direct_apply_still_snapshots_and_checks_readback() {
+        let request = LightingRequest::Brightness(protocol::Brightness::parse("5").unwrap());
+        let (result, trace) = synthetic_request("brightness", "no_review", &request);
+        assert!(result.error.is_none());
+        assert_eq!(result.configuration_readback, "verified");
+        assert_eq!(
+            trace,
+            [
+                "read:Model",
+                "read:Configuration",
+                "read:StaticMatrix",
+                "snapshot",
+                "write:Configuration",
+                "read:StaticMatrix",
+                "read:Configuration"
+            ]
+        );
+
+        let (result, trace) = synthetic("no_review");
+        assert_eq!(result.error.unwrap().code, "approval_required");
+        assert!(trace.is_empty());
+    }
+
+    #[test]
     fn snapshot_precedes_single_ordered_writes_and_exact_readbacks() {
         let (result, trace) = synthetic("");
         assert!(result.error.is_none());
@@ -1193,7 +1334,7 @@ mod tests {
     #[test]
     fn effect_execution_is_configuration_only_and_noops_skip_snapshot_and_transfers() {
         let request = LightingRequest::Effect(Effect::from_id(3).unwrap());
-        let (result, trace) = synthetic_request("effect", "", request);
+        let (result, trace) = synthetic_request("effect", "", &request);
         assert!(result.error.is_none());
         assert_eq!(result.matrix_write, "skipped_unchanged");
         assert_eq!(result.configuration_write, "accepted");
@@ -1216,7 +1357,7 @@ mod tests {
         );
         assert!(result.snapshot_path.is_some());
         assert!(!result.visual_verified && !result.hardware_verified);
-        let (result, trace) = synthetic_request("effect_noop", "", request);
+        let (result, trace) = synthetic_request("effect_noop", "", &request);
         assert!(result.error.is_none() && result.no_op);
         assert!(result.snapshot_path.is_none());
         assert!(result.configuration_diff.is_empty());
@@ -1231,7 +1372,7 @@ mod tests {
     #[test]
     fn brightness_reuses_single_write_readbacks_noops_and_failure_guards() {
         let request = LightingRequest::Brightness(protocol::Brightness::parse("5").unwrap());
-        let (result, trace) = synthetic_request("brightness", "", request);
+        let (result, trace) = synthetic_request("brightness", "", &request);
         assert!(result.error.is_none() && !result.no_op);
         assert_eq!(result.requested_brightness, Some(5));
         assert_eq!(result.previous_brightness, Some(9));
@@ -1256,7 +1397,7 @@ mod tests {
                 "read:Configuration"
             ]
         );
-        let (result, trace) = synthetic_request("brightness_noop", "", request);
+        let (result, trace) = synthetic_request("brightness_noop", "", &request);
         assert!(result.error.is_none() && result.no_op && result.snapshot_path.is_none());
         assert_eq!(result.configuration_write, "skipped_unchanged");
         assert_eq!(result.matrix_write, "skipped_unchanged");
@@ -1282,7 +1423,7 @@ mod tests {
             ),
             ("matrix_mismatch", "matrix_readback_mismatch", 1),
         ] {
-            let (result, trace) = synthetic_request("brightness", failure, request);
+            let (result, trace) = synthetic_request("brightness", failure, &request);
             assert_eq!(result.error.unwrap().code, code, "{failure}");
             assert_eq!(
                 trace.iter().filter(|s| s.starts_with("write:")).count(),
@@ -1306,7 +1447,7 @@ mod tests {
     #[test]
     fn speed_reuses_configuration_only_execution_noops_and_failure_guards() {
         let request = LightingRequest::Speed(protocol::Speed::parse("0").unwrap());
-        let (result, trace) = synthetic_request("speed", "", request);
+        let (result, trace) = synthetic_request("speed", "", &request);
         assert!(result.error.is_none() && !result.no_op);
         assert_eq!(result.active_effect.unwrap().id, 3);
         assert_eq!(result.previous_speed, Some(3));
@@ -1338,7 +1479,7 @@ mod tests {
                 "read:Configuration"
             ]
         );
-        let (result, trace) = synthetic_request("speed_noop", "", request);
+        let (result, trace) = synthetic_request("speed_noop", "", &request);
         assert!(result.error.is_none() && result.no_op && result.snapshot_path.is_none());
         assert_eq!(result.matrix_write, "skipped_unchanged");
         assert_eq!(result.configuration_write, "skipped_unchanged");
@@ -1364,7 +1505,7 @@ mod tests {
             ),
             ("matrix_mismatch", "matrix_readback_mismatch", 1),
         ] {
-            let (result, trace) = synthetic_request("speed", failure, request);
+            let (result, trace) = synthetic_request("speed", failure, &request);
             assert_eq!(result.error.unwrap().code, code, "{failure}");
             assert_eq!(
                 trace.iter().filter(|s| s.starts_with("write:")).count(),
@@ -1390,7 +1531,7 @@ mod tests {
     #[test]
     fn indicator_uses_existing_review_snapshot_and_readback_guards() {
         let request = LightingRequest::Indicator(protocol::IndicatorMode::SlowBlinking);
-        let (result, trace) = synthetic_request("indicator", "", request);
+        let (result, trace) = synthetic_request("indicator", "", &request);
         assert!(result.error.is_none() && !result.no_op);
         assert_eq!(
             result.previous_indicator,
@@ -1421,7 +1562,7 @@ mod tests {
                 "read:Configuration"
             ]
         );
-        let (result, trace) = synthetic_request("indicator_noop", "", request);
+        let (result, trace) = synthetic_request("indicator_noop", "", &request);
         assert!(result.error.is_none() && result.no_op && result.snapshot_path.is_none());
         assert!(
             trace
@@ -1453,7 +1594,7 @@ mod tests {
             ("matrix_mismatch", "matrix_readback_mismatch", 1),
             ("signature_readback", "invalid_signature", 1),
         ] {
-            let (result, trace) = synthetic_request("indicator", failure, request);
+            let (result, trace) = synthetic_request("indicator", failure, &request);
             assert_eq!(result.error.unwrap().code, code, "{failure}");
             assert_eq!(
                 trace.iter().filter(|s| s.starts_with("write:")).count(),
@@ -1468,7 +1609,7 @@ mod tests {
     #[test]
     fn palette_reuses_single_write_noops_and_failure_handling() {
         let request = LightingRequest::Palette(protocol::Palette::parse("blue").unwrap());
-        let (result, trace) = synthetic_request("palette", "", request);
+        let (result, trace) = synthetic_request("palette", "", &request);
         assert!(result.error.is_none() && !result.no_op);
         assert_eq!(result.active_effect.unwrap().id, 1);
         assert_eq!(result.previous_palette.unwrap().name, "yellow");
@@ -1496,7 +1637,7 @@ mod tests {
                 "read:Configuration"
             ]
         );
-        let (result, trace) = synthetic_request("palette_noop", "", request);
+        let (result, trace) = synthetic_request("palette_noop", "", &request);
         assert!(result.error.is_none() && result.no_op && result.snapshot_path.is_none());
         assert_eq!(result.configuration_write, "skipped_unchanged");
         assert_eq!(result.matrix_write, "skipped_unchanged");
@@ -1522,7 +1663,7 @@ mod tests {
             ),
             ("matrix_mismatch", "matrix_readback_mismatch", 1),
         ] {
-            let (result, trace) = synthetic_request("palette", failure, request);
+            let (result, trace) = synthetic_request("palette", failure, &request);
             assert_eq!(result.error.unwrap().code, code, "{failure}");
             assert_eq!(
                 trace.iter().filter(|s| s.starts_with("write:")).count(),
@@ -1559,7 +1700,7 @@ mod tests {
             ("matrix_mismatch", "matrix_readback_mismatch", 1),
             ("signature_readback", "invalid_signature", 1),
         ] {
-            let (result, trace) = synthetic_request("effect", failure, request);
+            let (result, trace) = synthetic_request("effect", failure, &request);
             assert_eq!(result.error.unwrap().code, code, "{failure}");
             assert_eq!(
                 result.matrix_write,
@@ -1769,7 +1910,7 @@ mod tests {
         let (_, config, matrix, _, _) = fixture();
         let config = crate::wireless::parse_config(&config[8..136]).unwrap();
         let plan = crate::wireless::prepare(
-            LightingRequest::Brightness(protocol::Brightness::parse("5").unwrap()),
+            &LightingRequest::Brightness(protocol::Brightness::parse("5").unwrap()),
             &config,
             &matrix,
         )
