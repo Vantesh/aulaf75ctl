@@ -336,6 +336,7 @@ impl Session {
                 "USB re-enumeration, reboot or another device invalidated session restoration; use an explicitly reviewed lighting effect command",
             ));
         }
+        let mut saved_selector = None;
         if let Some(record) = record {
             if matches!(record.phase, Phase::OffPending | Phase::OnPending) {
                 return Err(state_error(
@@ -350,7 +351,10 @@ impl Session {
                         "Another operation selected an effect after Off; refusing to override it or replace the saved restoration target",
                     ));
                 }
-                self.check_off_state(record, config, matrix)?;
+                let selector = self.check_off_state(record, config, matrix)?;
+                if action == Action::On {
+                    saved_selector = Some(selector);
+                }
             }
         }
         let target = record
@@ -370,7 +374,14 @@ impl Session {
         } else {
             target
         };
-        let mut plan = protocol::prepare_effect(config, matrix, requested)?;
+        let mut plan = protocol::prepare_effect_for_transport(
+            config,
+            matrix,
+            requested,
+            false,
+            saved_selector,
+        )?;
+        plan.command = action.command();
         self.status = if action == Action::On && current.id != 0 {
             "already_on"
         } else if action == Action::Off && current.id != 0 {
@@ -395,7 +406,7 @@ impl Session {
         record: &Record,
         config: &Configuration,
         matrix: &[u8],
-    ) -> Result<(), Error> {
+    ) -> Result<[u8; 2], Error> {
         // Compare against the existing snapshot, never store a second full image.
         let parent = record
             .off_snapshot
@@ -435,6 +446,7 @@ impl Session {
         let rgb: Vec<u8> = serde_json::from_value(snapshot["raw"]["matrix"].clone())
             .map_err(|_| state_error("restoration_corrupt", "Invalid saved matrix"))?;
         if cfg.len() != protocol::CONFIG_LEN
+            || cfg[9] > 1
             || cfg[126..] != [0x5a, 0xa5]
             || (if cfg[9] == 1 { 21 } else { cfg[10] }) != record.previous_effect
             || rgb.len() != protocol::STATIC_RGB_LEN
@@ -444,6 +456,7 @@ impl Session {
                 "Saved state does not match the restoration target",
             ));
         }
+        let selector = [cfg[9], cfg[10]];
         let mut expected = cfg;
         expected[9] = 0;
         expected[10] = 0;
@@ -454,7 +467,7 @@ impl Session {
                 "Configuration or stored RGB changed since verified Off; refusing historical restoration",
             ));
         }
-        Ok(())
+        Ok(selector)
     }
 
     // Called only after the ordinary fresh-plan review check and snapshot sync.

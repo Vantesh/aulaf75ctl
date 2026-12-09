@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{ffi::OsStr, path::PathBuf};
 
 use crate::{
     Error,
@@ -6,7 +6,7 @@ use crate::{
     protocol::{Brightness, Color, Effect, IndicatorMode, LightingRequest, Palette, Speed},
 };
 
-pub const HELP: &str = "aulaf75ctl — AULA F75 wired / 2.4 GHz lighting control (Linux)
+pub const HELP: &str = "aulaf75ctl: AULA F75 lighting and settings on Linux
 
 Usage: aulaf75ctl [--json] [--transport wired|wireless] <devices|status>
        aulaf75ctl [--json] battery [--transport wireless]
@@ -37,40 +37,37 @@ Usage: aulaf75ctl [--json] [--transport wired|wireless] <devices|status>
        aulaf75ctl indicator mode <mode> --transport wired --apply [--review <dry-run.json>] [--json]
        aulaf75ctl --version
 
-devices   Passive USB HID discovery; sends no protocol requests
-status    Validate/read configuration over USB or the 2.4 GHz receiver
+devices   List connected keyboards without sending a request to them
+status    Read settings over USB or the 2.4 GHz receiver
 battery   Read the estimated battery percentage over the 2.4 GHz receiver
-keymap    Read the Base and Fn layers without changing key bindings
-sleep     Set the 2.4 GHz receiver sleep timeout (seconds or never)
---json    Emit one schema-versioned JSON object; diagnostics go to stderr
---dry-run Color preview: hardware-free packet; persistent lighting: read-only device-backed diff
---details Include full persistent lighting review data and packets (requires --json)
+keymap    Show the normal and Fn key bindings
+sleep     Set the sleep timer over the 2.4 GHz receiver (seconds or never)
+--json    Print one JSON object; send errors to stderr
+--dry-run Show what would change. For lighting color, no keyboard is needed.
+--details Include the full change report (requires --json)
 
-Color preview sends wired 0x08 or wireless 0x88 after mode checks.
-The preview may be transient; its physical behavior is unverified. Unknown modes are rejected.
-Persistent changes require --apply and save a snapshot before writing.
-Stored RGB writes (static, keys, restore) require a matching review.
-Lighting export emits a standalone RGB layout JSON file.
-Native effect/brightness/speed/palette commands also accept --transport wireless.
-Wireless static RGB edits the stored colors without changing the active effect.
-Wireless stored RGB requires Self-defined mode. Indicator and session On/Off are wired-only.
-Without a selection, persistent commands prefer wired, then a single receiver.
-Wired color changes retain Studio's effect refresh; identical requests skip writes.
-Default output is concise; --dry-run --details --json creates an applicable review.
-Visible competing HID holders are rejected; the advisory lock is not exclusive.
-Effect selection preserves saved brightness, speed, palette and per-key RGB.
-Effect names/IDs: fixed-on(1), rainbow(3), self-defined(21), off(0),
-and the other complete Studio effect names (see README).
-IDs 9, 14 and 18 are recognized but rendered incorrectly on the tested F75.
-Brightness changes only the active effect's saved level (0-9), preserving RGB.
-Speed changes the active animation's saved level (0-4), where available, preserving palette.
-Palettes: red(0), green(1), blue(2), yellow(3), magenta(4), cyan(5), white(6), random(7).
-Palette selection preserves speed and requires a palette-capable active effect.
-Off selects native effect 0; On restores a verified target for the same USB instance.
-Session restoration ends on USB re-enumeration or reboot; no startup restoration.
-Indicator mode changes only configuration byte 0x12; software-write behavior is physically unverified.
-Close other keyboard-control applications before requesting status or a preview.
-Run as your normal desktop user, never with sudo.";
+The color preview is temporary. It only works in supported lighting modes.
+Use --apply to save changes. A backup is saved before writing to the keyboard.
+To save, edit, or restore per-key colors, first run the same command with
+--dry-run --details --json. Save that output and pass it to --review when applying.
+Use lighting export to save your current per-key colors as a JSON file.
+Over 2.4 GHz, select Self-defined before changing stored per-key colors.
+The charging indicator and lighting off/on commands work only over USB.
+If you do not choose a connection, commands that save changes prefer USB,
+then try a single 2.4 GHz receiver.
+
+Effect names and IDs include fixed-on (1), rainbow (3), self-defined (21),
+and off (0). See the README for the full list. Effects 9, 14 and 18 did not
+look right on the keyboard we tested.
+Brightness (0–9), speed (0–4), and palette apply to the current effect.
+Not all effects support speed or a palette.
+Palettes: red (0), green (1), blue (2), yellow (3), magenta (4), cyan (5), white (6), random (7).
+Lighting on restores the effect saved by lighting off during the same USB
+connection. Unplugging the keyboard or rebooting ends that session.
+The indicator command writes the saved setting, but its effect on the light
+has not been confirmed.
+Close other keyboard-control apps before using this tool.
+Run as your normal user, without sudo.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -96,32 +93,44 @@ pub struct Options {
     pub dry_run: bool,
 }
 
-pub fn parse(args: &[String]) -> Result<Options, Error> {
+pub fn parse(args: &[impl AsRef<OsStr>]) -> Result<Options, Error> {
     let mut positional = Vec::new();
+    let mut restore_path = None;
     let mut transport = None;
     let mut dry_run = false;
     let mut apply = false;
     let mut review = None;
     let mut details = false;
     let mut key = None;
-    let json = args.iter().any(|arg| arg == "--json");
-    let mut args = args.iter();
+    let json = args.iter().any(|arg| arg.as_ref() == "--json");
+    let mut args = args.iter().map(AsRef::as_ref);
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        if positional == ["lighting", "restore"] && !arg.as_encoded_bytes().starts_with(b"-") {
+            restore_path = Some(arg);
+            positional.push("<path>");
+            continue;
+        }
+        let arg = arg
+            .to_str()
+            .ok_or_else(|| Error::new("invalid_arguments", "Expected a UTF-8 command or option"))?;
+        match arg {
             "--json" => {}
             "--details" if !details => details = true,
             "--apply" if !apply => apply = true,
             "--review" if review.is_none() => {
                 review = Some(PathBuf::from(
-                    args.next().filter(|p| !p.starts_with('-')).ok_or_else(|| {
-                        Error::new("invalid_arguments", "Expected --review <dry-run.json>")
-                    })?,
+                    args.next()
+                        .filter(|p| !p.as_encoded_bytes().starts_with(b"-"))
+                        .ok_or_else(|| {
+                            Error::new("invalid_arguments", "Expected --review <dry-run.json>")
+                        })?,
                 ));
             }
             "--dry-run" if !dry_run => dry_run = true,
             "--key" if key.is_none() => {
                 key = Some(
                     args.next()
+                        .and_then(OsStr::to_str)
                         .and_then(|arg| arg.parse::<u8>().ok())
                         .filter(|&n| n < 126)
                         .ok_or_else(|| {
@@ -133,7 +142,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                 );
             }
             "--transport" if transport.is_none() => {
-                transport = Some(match args.next().map(String::as_str) {
+                transport = Some(match args.next().and_then(OsStr::to_str) {
                     Some("wired") => Transport::Wired,
                     Some("wireless") => Transport::Wireless,
                     _ => {
@@ -170,7 +179,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                     "Unknown or duplicate option; see --help",
                 ));
             }
-            _ => positional.push(arg.as_str()),
+            _ => positional.push(arg),
         }
     }
     if key.is_some() && !matches!(positional.as_slice(), ["lighting", "static", _]) {
@@ -190,7 +199,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                 None => LightingRequest::Static(color),
             })
         }
-        ["lighting", "restore", path] => {
+        ["lighting", "restore", _] => {
             if !dry_run && !(apply && review.is_some()) {
                 return Err(Error::new(
                     "approval_required",
@@ -198,7 +207,7 @@ pub fn parse(args: &[String]) -> Result<Options, Error> {
                 ));
             }
             Some(LightingRequest::RestoreRgb(crate::rgb_layout::load(
-                path.as_ref(),
+                restore_path.expect("parsed restore path").as_ref(),
             )?))
         }
         ["lighting", "keys", assignments @ ..] if !assignments.is_empty() => Some(

@@ -691,6 +691,8 @@ pub struct ReviewState {
 
 #[derive(Debug, Serialize)]
 pub struct LightingPlan {
+    #[serde(skip)]
+    pub command: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<crate::device::Transport>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -787,29 +789,6 @@ impl LightingPlan {
         Ok(storage_packet(command, payload))
     }
 
-    pub fn command(&self) -> &'static str {
-        if let Some(power) = &self.power {
-            power.action.command()
-        } else if self.requested_sleep_timeout_seconds.is_some() {
-            "sleep_timeout"
-        } else if self.requested_indicator.is_some() {
-            "indicator_mode"
-        } else if self.requested_palette.is_some() {
-            "lighting_palette"
-        } else if self.requested_speed.is_some() {
-            "lighting_speed"
-        } else if self.requested_brightness.is_some() {
-            "lighting_brightness"
-        } else if self.requested_effect.is_some() {
-            "lighting_effect"
-        } else if self.rendering == "rgb_restore" {
-            "lighting_restore"
-        } else if self.edits.is_some() {
-            "lighting_keys"
-        } else {
-            "lighting_static"
-        }
-    }
     pub fn plan_key(&self) -> &'static str {
         if self.power.is_some() {
             "power_plan"
@@ -974,7 +953,7 @@ pub fn prepare_effect(
     matrix_reply: &[u8],
     effect: Effect,
 ) -> Result<LightingPlan, Error> {
-    prepare_effect_for_transport(config, matrix_reply, effect, false)
+    prepare_effect_for_transport(config, matrix_reply, effect, false, None)
 }
 
 pub fn prepare_effect_for_transport(
@@ -982,6 +961,7 @@ pub fn prepare_effect_for_transport(
     matrix_reply: &[u8],
     effect: Effect,
     wireless: bool,
+    saved_selector: Option<[u8; 2]>,
 ) -> Result<LightingPlan, Error> {
     let effect = Effect::from_id(effect.id)?;
     let previous = config.active_effect.ok_or_else(|| Error::new("unsupported_configuration", "Current configuration uses an unknown effect/layout; refusing to replace it with defaults"))?;
@@ -999,7 +979,9 @@ pub fn prepare_effect_for_transport(
     let mut modified = config.bytes;
     // Compare the active mode, not the retained native selection.
     let wireless_self_defined = wireless && effect.id == 21;
-    if wireless_self_defined {
+    if let Some(selector) = saved_selector {
+        modified[9..11].copy_from_slice(&selector);
+    } else if wireless_self_defined {
         modified[9..11].copy_from_slice(&PER_KEY_MODE);
     } else if previous.id != effect.id {
         modified[9] = u8::from(effect.id == 21);
@@ -1246,6 +1228,7 @@ fn build_plan(
         steps.push(planned_packet(4, &modified));
     }
     LightingPlan {
+        command: request.command(),
         transport: None,
         previous_indicator: request.indicator().and(config.charging_indicator.mode),
         requested_indicator: request.indicator(),
@@ -1457,7 +1440,7 @@ mod tests {
             for target in 0..=3 {
                 let mode = IndicatorMode::from_value(target).unwrap();
                 let plan = prepare_indicator(&config, &matrix, mode).unwrap();
-                assert_eq!(plan.command(), "indicator_mode");
+                assert_eq!(plan.command, "indicator_mode");
                 assert_eq!(plan.plan_key(), "indicator_plan");
                 assert_eq!(plan.no_op, value == target);
                 assert_eq!(plan.parameter_offset, Some(0x12));

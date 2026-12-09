@@ -1,5 +1,33 @@
 use std::process::Command;
 
+#[test]
+fn non_utf8_restore_path_reaches_the_layout_reader() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = std::env::temp_dir().join(format!("aula-cli-path-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(OsStr::from_bytes(b"layout-\xff"));
+    std::fs::write(&path, b"{}").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_aulaf75ctl"))
+        .args(["lighting", "restore"])
+        .arg(&path)
+        .args(["--dry-run", "--json"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["error"]["code"], "invalid_rgb_layout");
+    assert!(
+        report["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("schema 1")
+    );
+}
+
 // Only metadata, dry-runs and rejected operations: these processes cannot reach discovery
 // or a hardware request, even when the developer has a keyboard plugged in.
 #[test]

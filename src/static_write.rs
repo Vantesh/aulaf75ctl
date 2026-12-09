@@ -169,7 +169,7 @@ fn validate_review(plan: &LightingPlan, review: &Value) -> Result<(), Error> {
     let expected = serde_json::to_value(plan)
         .map_err(|_| Error::new("invalid_review", "Cannot compare the lighting plan"))?;
     if review["schema_version"] != 1
-        || review["command"] != plan.command()
+        || review["command"] != plan.command
         || review["ok"] != true
         || !review["error"].is_null()
         || review.get("static_result").is_some()
@@ -277,10 +277,6 @@ pub fn execute(
             check_access()?;
             result.failed_step = Some("snapshot");
             result.snapshot_path = Some(save(&plan)?);
-            if let Some(session) = power.as_mut() {
-                result.failed_step = Some("restoration_pending");
-                session.begin(&plan, result.snapshot_path.as_ref().unwrap())?;
-            }
         }
         if plan.matrix_diff.is_empty() {
             result.matrix_write = "skipped_unchanged";
@@ -297,6 +293,17 @@ pub fn execute(
         } else {
             result.failed_step = Some("configuration_access");
             check_access()?;
+            result.failed_step = Some("configuration_recheck");
+            if protocol::parse_config(&read(ReadReport::Configuration)?)?.bytes != config.bytes {
+                return Err(Error::new(
+                    "configuration_changed",
+                    "Device settings changed during apply; no configuration write was sent",
+                ));
+            }
+            if let Some(session) = power.as_mut() {
+                result.failed_step = Some("restoration_pending");
+                session.begin(&plan, result.snapshot_path.as_ref().unwrap())?;
+            }
             result.failed_step = Some("configuration_write");
             result.configuration_write = "uncertain";
             send(&plan, WriteStep::Configuration)?;
@@ -392,6 +399,20 @@ fn snapshot_error() -> Error {
     )
 }
 
+fn create_snapshot_dir(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    create_snapshot_dir(parent)?;
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {}
+        Err(e) => return Err(e),
+    }
+    fs::File::open(parent)?.sync_all()
+}
+
 fn save_snapshot_at(
     state: &Path,
     name: &str,
@@ -402,21 +423,13 @@ fn save_snapshot_at(
     if !state.is_absolute() {
         return Err(snapshot_error());
     }
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(state)
-        .map_err(|_| snapshot_error())?;
+    create_snapshot_dir(state).map_err(|_| snapshot_error())?;
     let metadata = fs::symlink_metadata(state).map_err(|_| snapshot_error())?;
     if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
         return Err(snapshot_error());
     }
     let directory = state.join("aulaf75ctl");
-    match DirBuilder::new().mode(0o700).create(&directory) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => return Err(snapshot_error()),
-    }
+    create_snapshot_dir(&directory).map_err(|_| snapshot_error())?;
     let metadata = fs::symlink_metadata(&directory).map_err(|_| snapshot_error())?;
     if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o777 != 0o700 {
         return Err(snapshot_error());
@@ -440,7 +453,7 @@ fn save_snapshot_at(
     let mut snapshot = json!({"schema_version": 1, "metadata": {
         "usb_id": "258a:010c", "interface_number": 1, "model_identity": "f75_cd",
         "model_reply": protocol::F75_MODEL, "timestamp_unix_ms": timestamp,
-        "intended_operation": {"command": plan.command(),
+        "intended_operation": {"command": plan.command,
             "configuration_offsets": plan.configuration_diff.iter().map(|c| c.offset).collect::<Vec<_>>(),
             "configuration_refresh": plan.configuration_refresh}},
         "raw": {"configuration": plan.original_configuration.as_slice(),
@@ -578,24 +591,26 @@ mod tests {
         if failure == "configuration_mismatch" {
             after[8 + 26] ^= 1;
         }
-        let mut replies = [
+        let mut replies = vec![
             (ReadReport::Model, model),
             (ReadReport::Configuration, fresh),
             (ReadReport::StaticMatrix, matrix.to_vec()),
             (ReadReport::StaticMatrix, matrix_after),
             (ReadReport::Configuration, after.clone()),
-        ]
-        .into_iter()
-        .enumerate();
+        ];
+        if !plan.no_op {
+            replies.insert(3, (ReadReport::Configuration, config.to_vec()));
+        }
+        let mut replies = replies.into_iter();
         let trace = RefCell::new(Vec::new());
         let result = execute(
             &LightingRequest::Power(action),
             Some(&review),
             |kind| {
-                let (i, (expected, reply)) = replies.next().unwrap();
+                let (expected, reply) = replies.next().unwrap();
                 assert_eq!(kind, expected);
                 trace.borrow_mut().push(format!("read:{kind:?}"));
-                if failure == "commit" && i == 4 {
+                if failure == "commit" && replies.len() == 0 {
                     fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
                 }
                 Ok(reply)
@@ -737,7 +752,7 @@ mod tests {
                     &matrix,
                 )
                 .unwrap();
-            assert_eq!(plan.command(), "lighting_on");
+            assert_eq!(plan.command, "lighting_on");
             assert_eq!(plan.plan_key(), "power_plan");
             assert!(plan.matrix_diff.is_empty());
             assert!(plan.write_packet(WriteStep::Matrix).is_err());
@@ -746,7 +761,6 @@ mod tests {
             assert!(on.error.is_none());
             assert_eq!(trace.iter().filter(|s| *s == "write:04").count(), 1);
             assert_eq!(on.power.as_ref().unwrap().restoration_status, "on_verified");
-            config[8 + 10] = effect; // Selection uses Studio's canonical Self-defined ID.
             assert_eq!(&on_config[8..136], &config[8..136]);
             assert!(!on.hardware_verified && !on.visual_verified);
             let record = fs::read(&path).unwrap();
@@ -1090,7 +1104,7 @@ mod tests {
         let plan = request
             .prepare(&protocol::parse_config(&config).unwrap(), &matrix)
             .unwrap();
-        assert_eq!(plan.command(), "lighting_keys");
+        assert_eq!(plan.command, "lighting_keys");
         let changes: Vec<_> = plan
             .matrix_diff
             .iter()
@@ -1167,8 +1181,7 @@ mod tests {
         let plan = request
             .prepare(&protocol::parse_config(&config).unwrap(), &matrix)
             .unwrap();
-        let mut review =
-            json!({"schema_version":1,"command":plan.command(),"ok":true,"error":null});
+        let mut review = json!({"schema_version":1,"command":plan.command,"ok":true,"error":null});
         review[plan.plan_key()] = serde_json::to_value(&plan).unwrap();
         match failure {
             "model" => model[13] ^= 1,
@@ -1208,15 +1221,21 @@ mod tests {
         if failure == "signature_readback" {
             config_after[134] ^= 1;
         }
-        let mut replies = [
+        let mut replies = vec![
             (ReadReport::Model, model),
             (ReadReport::Configuration, config),
             (ReadReport::StaticMatrix, matrix),
             (ReadReport::StaticMatrix, matrix_after),
             (ReadReport::Configuration, config_after),
-        ]
-        .into_iter()
-        .enumerate();
+        ];
+        if !plan.configuration_diff.is_empty() || plan.configuration_refresh {
+            let mut latest = replies[1].1.clone();
+            if failure == "knob_changed" {
+                latest[8 + 26] ^= 1;
+            }
+            replies.insert(3, (ReadReport::Configuration, latest));
+        }
+        let mut replies = replies.into_iter();
         let trace = RefCell::new(Vec::new());
         let mut access_checks = 0;
         let result = execute(
@@ -1224,10 +1243,10 @@ mod tests {
             (failure != "no_review").then_some(&review),
             |kind| {
                 trace.borrow_mut().push(format!("read:{kind:?}"));
-                let (index, (expected, reply)) = replies.next().unwrap();
+                let (expected, reply) = replies.next().unwrap();
                 assert_eq!(kind, expected);
-                if (index == 3 && failure == "matrix_readback")
-                    || (index == 4 && failure == "configuration_readback")
+                if (replies.len() == 1 && failure == "matrix_readback")
+                    || (replies.len() == 0 && failure == "configuration_readback")
                 {
                     Err(Error::new("disconnected", "Synthetic readback disconnect"))
                 } else {
@@ -1292,6 +1311,7 @@ mod tests {
                 "read:Configuration",
                 "read:StaticMatrix",
                 "snapshot",
+                "read:Configuration",
                 "write:Configuration",
                 "read:StaticMatrix",
                 "read:Configuration"
@@ -1315,6 +1335,7 @@ mod tests {
                 "read:StaticMatrix",
                 "snapshot",
                 "write:Matrix",
+                "read:Configuration",
                 "write:Configuration",
                 "read:StaticMatrix",
                 "read:Configuration"
@@ -1350,6 +1371,7 @@ mod tests {
                 "read:Configuration",
                 "read:StaticMatrix",
                 "snapshot",
+                "read:Configuration",
                 "write:Configuration",
                 "read:StaticMatrix",
                 "read:Configuration"
@@ -1392,6 +1414,7 @@ mod tests {
                 "read:Configuration",
                 "read:StaticMatrix",
                 "snapshot",
+                "read:Configuration",
                 "write:Configuration",
                 "read:StaticMatrix",
                 "read:Configuration"
@@ -1474,6 +1497,7 @@ mod tests {
                 "read:Configuration",
                 "read:StaticMatrix",
                 "snapshot",
+                "read:Configuration",
                 "write:Configuration",
                 "read:StaticMatrix",
                 "read:Configuration"
@@ -1557,6 +1581,7 @@ mod tests {
                 "read:Configuration",
                 "read:StaticMatrix",
                 "snapshot",
+                "read:Configuration",
                 "write:Configuration",
                 "read:StaticMatrix",
                 "read:Configuration"
@@ -1632,6 +1657,7 @@ mod tests {
                 "read:Configuration",
                 "read:StaticMatrix",
                 "snapshot",
+                "read:Configuration",
                 "write:Configuration",
                 "read:StaticMatrix",
                 "read:Configuration"
@@ -1745,6 +1771,15 @@ mod tests {
             assert_eq!(result.configuration_write, "not_attempted");
             assert_eq!(result.matrix_readback, "not_attempted");
         }
+    }
+
+    #[test]
+    fn knob_change_after_matrix_write_prevents_stale_configuration_refresh() {
+        let (result, trace) = synthetic_case("subsequent", "knob_changed", Color([255, 0, 0]));
+        assert_eq!(result.error.unwrap().code, "configuration_changed");
+        assert_eq!(result.matrix_write, "accepted");
+        assert_eq!(result.configuration_write, "not_attempted");
+        assert!(!trace.iter().any(|step| step == "write:Configuration"));
     }
 
     #[test]

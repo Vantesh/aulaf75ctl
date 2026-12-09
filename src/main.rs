@@ -253,7 +253,7 @@ fn operate(
 }
 
 fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
     let json = args.iter().any(|arg| arg == "--json");
     let details = args.iter().any(|arg| arg == "--details");
     let (report, argument_error) = match cli::parse(&args) {
@@ -694,7 +694,7 @@ fn print_lighting_plan(out: &mut impl Write, plan: &protocol::LightingPlan) -> i
             plan.brightness
                 .map_or_else(|| "inapplicable".into(), |b| format!("{b}/9"))
         )?;
-    } else if plan.command() == "lighting_restore" {
+    } else if plan.command == "lighting_restore" {
         writeln!(
             out,
             "RGB restore plan: active effect and configuration unchanged; no-op {}",

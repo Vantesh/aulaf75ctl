@@ -272,7 +272,7 @@ pub fn prepare(
     } else if request.is_stored_rgb() {
         protocol::prepare_stored_rgb(config, matrix, request, true)?
     } else if let Some(effect) = request.effect() {
-        protocol::prepare_effect_for_transport(config, matrix, effect, true)?
+        protocol::prepare_effect_for_transport(config, matrix, effect, true, None)?
     } else {
         request.prepare(config, matrix)?
     };
@@ -899,6 +899,7 @@ mod tests {
             "no_review",
             "stale",
             "wired_review",
+            "win_lock_changed",
             "snapshot",
             "ack",
             "readback",
@@ -912,10 +913,15 @@ mod tests {
                 ..Fake::default()
             };
             io.replies.extend(responses(0x42, &[0; 378]));
+            let mut latest = original;
+            if case == "win_lock_changed" {
+                latest[15] ^= 1;
+            }
+            io.replies.extend(responses(0x44, &latest));
             let frames = packets(4, &plan.configuration);
             io.replies.extend(frames.iter().map(|p| p.to_vec()));
             if case == "ack" {
-                io.send_failure = Some(4);
+                io.send_failure = Some(5);
             }
             io.replies.extend(responses(0x42, &[0; 378]));
             let mut after = plan.configuration;
@@ -958,7 +964,10 @@ mod tests {
             assert!(result.model.is_none());
             assert!(!result.hardware_verified && !result.visual_verified);
             let writes = io.borrow().sent.iter().filter(|p| p[1] == 4).count();
-            if matches!(case, "stale" | "wired_review" | "snapshot") {
+            if case == "win_lock_changed" {
+                assert_eq!(result.error.unwrap().code, "configuration_changed");
+                assert_eq!(writes, 0);
+            } else if matches!(case, "stale" | "wired_review" | "snapshot") {
                 assert_eq!(writes, 0);
             } else if case == "ack" {
                 assert_eq!(writes, 2);
